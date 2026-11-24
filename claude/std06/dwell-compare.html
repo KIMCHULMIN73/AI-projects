@@ -1,0 +1,161 @@
+<!doctype html>
+<html lang="ko">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>체류 시간 문서 비교</title>
+<meta name="claude:viewport-fit-sides" content="cover">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+KR:wght@400;500;700&family=IBM+Plex+Mono:wght@500&display=swap">
+<style>
+/* 레이아웃: 두 문서를 왼쪽(1차)·오른쪽(체계적)으로 놓고, 기준별로 한 줄씩 맞대어 비교 */
+:root{
+  --bg:#f6f7f9; --surface:#ffffff; --fg:#1b2230; --muted:#5d6878; --line:#dde2ea;
+  --a:#b4581f; --a-soft:#fbeee4; --b:#2a5fb0; --b-soft:#e7eef9;
+  --sans:"IBM Plex Sans KR",system-ui,-apple-system,"Apple SD Gothic Neo","Malgun Gothic",sans-serif;
+  --mono:"IBM Plex Mono",ui-monospace,Menlo,monospace;
+}
+@media (prefers-color-scheme: dark){:root:not([data-theme="light"]){
+  --bg:#12161d; --surface:#1a2029; --fg:#e6eaf0; --muted:#9aa5b5; --line:#2c3440;
+  --a:#e79a63; --a-soft:#33241a; --b:#7fa8ec; --b-soft:#1b2a40; color-scheme:dark}}
+:root[data-theme="dark"]{
+  --bg:#12161d; --surface:#1a2029; --fg:#e6eaf0; --muted:#9aa5b5; --line:#2c3440;
+  --a:#e79a63; --a-soft:#33241a; --b:#7fa8ec; --b-soft:#1b2a40; color-scheme:dark}
+*{box-sizing:border-box}
+body{background:var(--bg);color:var(--fg);font-family:var(--sans);font-size:15px;line-height:1.6;
+  padding-left:max(16px,env(safe-area-inset-left,0px));padding-right:max(16px,env(safe-area-inset-right,0px));padding-block:32px 56px}
+.wrap{max-width:1080px;margin:0 auto;display:grid;gap:32px}
+h1,h2{text-wrap:balance;margin:0;line-height:1.3}
+h1{font-size:1.75rem}
+h2{font-size:1.15rem}
+p{margin:0}
+.lead{color:var(--muted);max-width:65ch}
+.docs{display:grid;grid-template-columns:1fr 1fr;gap:16px}
+.doc{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:18px 20px;display:grid;gap:6px;min-width:0}
+.doc.a{border-top:4px solid var(--a)} .doc.b{border-top:4px solid var(--b)}
+.tag{font-family:var(--mono);font-size:.72rem;letter-spacing:.06em;text-transform:uppercase}
+.a .tag,.tag.a{color:var(--a)} .b .tag,.tag.b{color:var(--b)}
+.doc h2{font-size:1.05rem}
+.doc a{color:inherit;font-size:.85rem;color:var(--muted);word-break:break-all}
+.doc .how{font-size:.9rem;color:var(--muted)}
+.section{display:grid;gap:12px}
+.filters{display:flex;flex-wrap:wrap;gap:8px}
+.filters button{font:inherit;font-size:.85rem;padding:6px 12px;border-radius:999px;border:1px solid var(--line);background:var(--surface);color:var(--fg);cursor:pointer}
+.filters button[aria-pressed="true"]{background:var(--fg);color:var(--bg);border-color:var(--fg)}
+.filters button:focus-visible{outline:2px solid var(--b);outline-offset:2px}
+.rows{display:grid;gap:10px}
+.row{display:grid;grid-template-columns:150px 1fr 1fr;background:var(--surface);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.row .k{padding:14px 16px;font-weight:700;font-size:.9rem;border-right:1px solid var(--line);display:grid;align-content:start;gap:6px}
+.row .k small{font-weight:400;color:var(--muted);font-size:.78rem}
+.cell{padding:14px 16px;min-width:0;font-size:.92rem}
+.cell.a{background:var(--a-soft)} .cell.b{background:var(--b-soft)}
+.cell ul{margin:0;padding-left:1.1em}
+.cell .none{color:var(--muted);font-style:italic}
+.pill{display:inline-block;font-size:.7rem;padding:1px 8px;border-radius:999px;border:1px solid var(--line);color:var(--muted);width:max-content}
+.verdict{background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:18px 20px;display:grid;gap:10px}
+.verdict ul{margin:0;padding-left:1.1em;display:grid;gap:6px}
+.colhead{display:grid;grid-template-columns:150px 1fr 1fr;font-size:.8rem;color:var(--muted)}
+.colhead span{padding:0 16px}
+@media (max-width:720px){
+  .docs{grid-template-columns:1fr}
+  .colhead{display:none}
+  .row{grid-template-columns:1fr}
+  .row .k{border-right:0;border-bottom:1px solid var(--line)}
+  .cell::before{display:block;font-family:var(--mono);font-size:.7rem;letter-spacing:.06em;text-transform:uppercase;margin-bottom:4px}
+  .cell.a::before{content:"1차 문서";color:var(--a)}
+  .cell.b::before{content:"체계적 구상";color:var(--b)}
+}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+
+<div class="wrap">
+  <header style="display:grid;gap:8px">
+    <h1>체류 시간 늘리기, 두 문서 비교</h1>
+    <p class="lead">같은 목표(웹 포트폴리오 평균 체류 시간 2배)를 두 방식으로 구상한 문서를 기준별로 나란히 놓았습니다. 1차 문서는 바로 떠올린 아이디어 목록이고, 두 번째 문서는 Sequential Thinking으로 7단계를 거쳐 정리한 실행 계획입니다.</p>
+  </header>
+
+  <div class="docs">
+    <div class="doc a">
+      <span class="tag">문서 1</span>
+      <h2>체류 시간 늘리기</h2>
+      <p class="how">바로 구상 · 6개 주제 + 실행 순서</p>
+      <a href="https://app.notion.com/p/4226a3351ece816d8fa0e660752405d8" target="_blank" rel="noopener">노션에서 열기 ↗</a>
+    </div>
+    <div class="doc b">
+      <span class="tag">문서 2</span>
+      <h2>체류시간 늘리기 - 체계적 구상</h2>
+      <p class="how">Sequential Thinking 7단계 · 8개 절 + 표 5개</p>
+      <a href="https://app.notion.com/p/4226a3351ece819da5e4ed7f9e0cd0f8" target="_blank" rel="noopener">노션에서 열기 ↗</a>
+    </div>
+  </div>
+
+  <section class="section">
+    <h2>기준별 비교</h2>
+    <div class="filters" role="group" aria-label="비교 항목 거르기">
+      <button type="button" id="f-all" data-f="all" aria-pressed="true">전체</button>
+      <button type="button" id="f-diff" data-f="diff" aria-pressed="false">큰 차이만</button>
+      <button type="button" id="f-same" data-f="same" aria-pressed="false">겹치는 부분</button>
+    </div>
+    <div class="colhead" aria-hidden="true"><span>기준</span><span class="tag a">1차 문서</span><span class="tag b">체계적 구상</span></div>
+    <div class="rows" id="rows"></div>
+  </section>
+
+  <section class="verdict">
+    <h2>정리</h2>
+    <ul>
+      <li><b>1차 문서</b>는 무엇을 할지(아이디어)를 넓게 보여 줍니다. 처음 방향을 잡거나 아이디어를 고를 때 좋습니다.</li>
+      <li><b>체계적 구상</b>은 왜, 어떤 순서로, 무엇으로 성공을 판단할지를 정합니다. 실제로 실행하고 결과를 확인할 때 좋습니다.</li>
+      <li>두 문서는 서로 보완합니다. 1차 문서의 아이디어가 체계적 구상의 가설 H1~H7로 옮겨져 있으므로, 실행은 체계적 구상을 기준으로 하고 새 아이디어는 1차 문서에서 가져와 가설로 추가하면 됩니다.</li>
+    </ul>
+  </section>
+</div>
+
+<script>
+const rows = [
+  {k:"목표를 다루는 방식", kind:"diff",
+   a:"‘체류 시간 2배’를 그대로 목표로 둡니다. 지표로 나누지는 않습니다.",
+   b:"체류 시간 ≈ 세션당 페이지 수 × 페이지당 참여 시간으로 나누고, 이탈·몰입·탐색 세 레버로 정리합니다. 1.4배 × 1.4배 ≈ 2배로 목표를 쪼갭니다."},
+  {k:"방문자 이해", kind:"diff",
+   a:null,
+   b:"채용 담당자, 실무 리뷰어, 의뢰인, 동료 네 유형으로 나누고 유형마다 원하는 것과 다음에 보여 줄 것을 정합니다."},
+  {k:"체류의 정의", kind:"diff",
+   a:"시간이 늘어나면 좋다고 봅니다.",
+   b:"억지로 붙잡지 않고 ‘실제로 보고 읽는 시간’만 목표로 삼습니다. 콘텐츠를 숨기거나 과한 애니메이션으로 시간을 늘리는 방법은 금지합니다."},
+  {k:"아이디어 범위", kind:"same",
+   a:"<ul><li>첫 화면·로딩 속도</li><li>케이스 스터디·데모</li><li>다음 프로젝트 추천·필터</li><li>인터랙티브 요소·이스터에그·방명록</li><li>모바일 가독성·목차·다크 모드</li></ul>",
+   b:"<ul><li>로딩 속도(H1), 첫 화면 문구(H2)</li><li>관련 작업 추천(H3), 필터(H4)</li><li>케이스 스터디(H5), 데모 영상(H6)</li><li>작업 노트(H7)</li></ul>"},
+  {k:"아이디어 표현 형식", kind:"diff",
+   a:"할 일 목록(불릿)입니다.",
+   b:"‘만약 ~하면 → ~지표가 오른다’ 형식의 가설 7개로 바꾸고, 각각에 레버와 성공 기준(예: 이탈률 -10%, 세션당 페이지 수 +25%)을 붙입니다."},
+  {k:"현재 상태 진단", kind:"diff",
+   a:"분석 도구로 기준값을 잡고 히트맵·스크롤 깊이를 본다고 짧게 언급합니다.",
+   b:"개선 전 2주 동안 확인할 체크리스트 7개(유입 경로별 이탈률, 스크롤 도달률, 상세 페이지 진입률, 모바일·데스크톱 차이, LCP 등)를 두고, 가장 나쁜 레버부터 손대도록 합니다."},
+  {k:"우선순위", kind:"diff",
+   a:"주차별 순서를 제시하지만 왜 그 순서인지는 설명하지 않습니다.",
+   b:"영향·확신·쉬움(ICE) 점수로 순서를 정합니다. 점수는 첫 추정값이며 진단 후 다시 매깁니다."},
+  {k:"실행 일정", kind:"same",
+   a:"5단계(1주차 → 이후 매월)로 제시합니다.",
+   b:"8주 로드맵 표로 제시하고, 기간마다 볼 지표를 함께 적습니다."},
+  {k:"실험·검증 방법", kind:"diff",
+   a:"한 번에 하나씩 바꾸고 2~4주 단위로 비교합니다.",
+   b:"방문자가 적어 A/B 테스트가 어렵다는 점을 짚고, 순차 적용 후 2주 전후를 비교합니다. 같은 기간의 유입 경로·SNS 공유 같은 외부 요인도 기록합니다."},
+  {k:"부작용 관리", kind:"diff",
+   a:null,
+   b:"문의, 이력서 다운로드, 외부 링크 클릭을 보조 지표로 함께 봅니다. 이 지표가 떨어지면 체류 시간이 늘어도 실패로 봅니다."},
+  {k:"리뷰 주기", kind:"diff",
+   a:"매월 지표를 보고 정리한다고 한 줄로 적습니다.",
+   b:"매주 핵심 지표 3개 확인, 2주마다 가설 판정과 ICE 갱신, 8주 후 종합 평가로 나눕니다."},
+];
+const box = document.getElementById("rows");
+const cell = (v, cls) => `<div class="cell ${cls}">${v ?? '<span class="none">다루지 않음</span>'}</div>`;
+box.innerHTML = rows.map(r => `
+  <div class="row" data-kind="${r.kind}">
+    <div class="k">${r.k}<span class="pill">${r.kind === "diff" ? "큰 차이" : "겹침"}</span></div>
+    ${cell(r.a, "a")}${cell(r.b, "b")}
+  </div>`).join("");
+const btns = document.querySelectorAll(".filters button");
+btns.forEach(b => b.addEventListener("click", () => {
+  btns.forEach(x => x.setAttribute("aria-pressed", String(x === b)));
+  const f = b.dataset.f;
+  box.querySelectorAll(".row").forEach(row => { row.hidden = f !== "all" && row.dataset.kind !== f; });
+}));
+</script>
