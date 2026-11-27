@@ -1,0 +1,167 @@
+:root {
+  --bg: #f6f5f1;
+  --card: #ffffff;
+  --text: #1f2328;
+  --muted: #6b7078;
+  --line: #e3e1da;
+  --accent: #1f7a4d;
+  --accent-text: #ffffff;
+  --danger: #b3261e;
+  --done: #9aa0a6;
+  color-scheme: light dark;
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #17191c;
+    --card: #212428;
+    --text: #e8e9eb;
+    --muted: #9ba1a8;
+    --line: #33373d;
+    --accent: #4cb782;
+    --accent-text: #0f1a14;
+    --danger: #f2877e;
+    --done: #6b7078;
+  }
+}
+
+* { box-sizing: border-box; }
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font: 16px/1.5 system-ui, -apple-system, "Noto Sans KR", "Apple SD Gothic Neo", sans-serif;
+}
+
+button, input, select { font: inherit; color: inherit; }
+
+.sr-only {
+  position: absolute; width: 1px; height: 1px; overflow: hidden;
+  clip: rect(0 0 0 0); white-space: nowrap;
+}
+
+.app { max-width: 640px; margin: 0 auto; padding: 28px 16px 96px; }
+
+.top { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+.top h1 { margin: 0; font-size: 1.6rem; letter-spacing: -0.02em; }
+.summary { margin: 0; color: var(--muted); font-size: 0.92rem; font-variant-numeric: tabular-nums; }
+.summary strong { color: var(--text); }
+
+/* 추가 폼 */
+.add {
+  display: grid;
+  grid-template-columns: 1fr 7.5rem 4.5rem auto;
+  gap: 8px;
+  margin-top: 18px;
+}
+.add input, .toolbar select {
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--card);
+}
+.add input:focus-visible, .toolbar select:focus-visible, .edit-input:focus-visible {
+  outline: 2px solid var(--accent); outline-offset: 1px; border-color: transparent;
+}
+.add-price, .add-qty { text-align: right; font-variant-numeric: tabular-nums; }
+
+button { cursor: pointer; }
+.primary {
+  padding: 10px 18px; border: 0; border-radius: 10px;
+  background: var(--accent); color: var(--accent-text); font-weight: 600;
+}
+.primary:hover { filter: brightness(1.08); }
+.ghost {
+  padding: 6px 10px; border: 1px solid var(--line); border-radius: 8px; background: transparent;
+  color: var(--muted); font-size: 0.9rem;
+}
+.ghost:hover:not(:disabled) { color: var(--danger); border-color: var(--danger); }
+.ghost:disabled { opacity: 0.45; cursor: default; }
+
+.error { margin: 6px 2px 0; color: var(--danger); font-size: 0.9rem; }
+
+@media (max-width: 480px) {
+  .add { grid-template-columns: 1fr 1fr 4.5rem; }
+  .add-name { grid-column: 1 / -1; }
+  .add .primary { grid-column: 1 / -1; }
+}
+
+/* 도구 줄 */
+.toolbar {
+  display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
+  margin: 18px 0 8px; color: var(--muted); font-size: 0.92rem;
+}
+.toolbar select { padding: 6px 10px; margin-left: 6px; color: var(--text); }
+.check-last { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
+.toolbar .ghost { margin-left: auto; }
+
+/* 목록 */
+.list {
+  list-style: none; margin: 0; padding: 0;
+  background: var(--card); border: 1px solid var(--line); border-radius: 14px; overflow: hidden;
+}
+.list:empty { display: none; }
+
+.item {
+  display: grid;
+  grid-template-columns: auto 1fr auto minmax(6.5rem, auto) auto; /* 가격 칸 최소 폭 — 수량 칸이 줄마다 같은 자리에 오게 */
+  align-items: center;
+  gap: 6px;
+  padding: 6px 8px 6px 12px;
+  border-top: 1px solid var(--line);
+}
+.item:first-child { border-top: 0; }
+
+.item .check { width: 20px; height: 20px; margin: 0 6px 0 0; accent-color: var(--accent); cursor: pointer; }
+
+.field {
+  min-width: 0; padding: 6px 8px; border: 0; border-radius: 8px; background: transparent;
+  text-align: left; font-variant-numeric: tabular-nums;
+}
+.field:hover { background: color-mix(in srgb, var(--line) 55%, transparent); }
+.field.name { overflow-wrap: anywhere; }
+.field.qty { color: var(--muted); font-size: 0.9rem; }
+.field.price { text-align: right; white-space: nowrap; }
+.field.price .sub { display: block; color: var(--muted); font-size: 0.78rem; line-height: 1.2; }
+.field.price.unset { color: var(--muted); font-size: 0.85rem; }
+
+.delete {
+  width: 32px; height: 32px; border: 0; border-radius: 8px; background: transparent;
+  color: var(--muted); font-size: 1.2rem; line-height: 1;
+}
+.delete:hover { color: var(--danger); background: color-mix(in srgb, var(--danger) 12%, transparent); }
+
+.item.done .field.name { color: var(--done); text-decoration: line-through; }
+.item.done .field.price, .item.done .field.qty { color: var(--done); }
+
+.edit-input {
+  width: 100%; min-width: 0; padding: 5px 8px;
+  border: 1px solid var(--line); border-radius: 8px; background: var(--bg);
+  font-variant-numeric: tabular-nums;
+}
+.edit-input.num { width: 7rem; text-align: right; }
+.edit-input.qty { width: 4.5rem; text-align: right; }
+
+.item.flash { animation: flash 1.2s ease-out; }
+@keyframes flash { from { background: color-mix(in srgb, var(--accent) 22%, transparent); } to { background: transparent; } }
+
+.empty { margin: 28px 0; text-align: center; color: var(--muted); }
+.hint { margin: 14px 2px 0; color: var(--muted); font-size: 0.82rem; }
+
+/* 되돌리기 알림 */
+.toast {
+  position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%);
+  display: flex; align-items: center; gap: 14px;
+  padding: 10px 12px 10px 16px; border-radius: 12px;
+  background: var(--text); color: var(--bg); box-shadow: 0 6px 24px rgb(0 0 0 / 0.2);
+  font-size: 0.92rem; max-width: calc(100% - 32px);
+}
+.toast[hidden] { display: none; }
+.toast button {
+  padding: 4px 10px; border: 0; border-radius: 8px;
+  background: color-mix(in srgb, var(--bg) 18%, transparent); color: inherit;
+  font-weight: 700; text-decoration: underline; text-underline-offset: 3px;
+}
+.toast button[hidden] { display: none; }

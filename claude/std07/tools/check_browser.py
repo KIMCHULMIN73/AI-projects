@@ -1,0 +1,373 @@
+#!/usr/bin/env python3
+"""장보기 앱 브라우저 점검. 개발 전용 — 앱은 이 파일을 로드하지 않는다.
+
+    python3 -B tools/check_browser.py
+
+빈 포트에 정적 서버를 띄우고, 새 프로필의 headless Chromium을 CDP로 조종해
+추가·체크·정렬·편집·삭제·되돌리기·새로고침 후 유지를 확인한다. 표준 라이브러리만 쓴다.
+스크린샷과 임시 프로필은 저장소 밖(임시 폴더)에 쓴다. 실패가 하나라도 있으면 종료 코드 1.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import os
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+WORK = Path(tempfile.gettempdir()) / "std07-browser-check"
+DEVNULL = subprocess.DEVNULL
+
+
+def free_port() -> int:
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+def wait_http(url: str, timeout: float = 15) -> None:
+    end = time.time() + timeout
+    while time.time() < end:
+        try:
+            urllib.request.urlopen(url, timeout=1).read()
+            return
+        except Exception:
+            time.sleep(0.2)
+    raise RuntimeError(f"응답 없음: {url}")
+
+
+def stop(proc) -> None:
+    if proc and proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+
+
+class WS:
+    """CDP에 필요한 만큼만 구현한 웹소켓 클라이언트."""
+
+    def __init__(self, url: str):
+        hostport, path = url.split("://", 1)[1].split("/", 1)
+        host, port = hostport.split(":")
+        self.sock = socket.create_connection((host, int(port)))
+        key = base64.b64encode(os.urandom(16)).decode()
+        self.sock.sendall((f"GET /{path} HTTP/1.1\r\nHost: {hostport}\r\nUpgrade: websocket\r\n"
+                           f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n").encode())
+        buf = b""
+        while b"\r\n\r\n" not in buf:
+            buf += self.sock.recv(4096)
+        head, self.pending = buf.split(b"\r\n\r\n", 1)
+        if b" 101 " not in head.split(b"\r\n")[0]:
+            raise RuntimeError(head)
+
+    def _read(self, n: int) -> bytes:
+        while len(self.pending) < n:
+            chunk = self.sock.recv(1 << 20)
+            if not chunk:
+                raise ConnectionError("websocket closed")
+            self.pending += chunk
+        out, self.pending = self.pending[:n], self.pending[n:]
+        return out
+
+    def send(self, text: str) -> None:
+        data = text.encode()
+        hdr = bytearray([0x81])
+        n = len(data)
+        if n < 126:
+            hdr.append(0x80 | n)
+        elif n < 65536:
+            hdr.append(0x80 | 126); hdr += struct.pack(">H", n)
+        else:
+            hdr.append(0x80 | 127); hdr += struct.pack(">Q", n)
+        mask = os.urandom(4)
+        self.sock.sendall(bytes(hdr) + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+
+    def recv(self) -> str:
+        msg = b""
+        while True:
+            b1, b2 = self._read(2)
+            fin, op, n = b1 & 0x80, b1 & 0x0F, b2 & 0x7F
+            if n == 126:
+                n = struct.unpack(">H", self._read(2))[0]
+            elif n == 127:
+                n = struct.unpack(">Q", self._read(8))[0]
+            payload = self._read(n)
+            if op == 0x8:
+                raise ConnectionError("websocket close frame")
+            if op in (0x9, 0xA):
+                continue
+            msg += payload
+            if fin:
+                return msg.decode("utf-8")
+
+
+class Browser:
+    def __init__(self):
+        self.profile = WORK / "chrome-profile"
+        self.proc = None
+        self.ws: WS | None = None
+        self.id = 0
+        self.events: list[dict] = []
+
+    def launch(self) -> "Browser":
+        binary = next((shutil.which(n) for n in (os.environ.get("CHROMIUM"), "chromium", "chromium-browser", "google-chrome")
+                       if n and shutil.which(n)), None)
+        if not binary:
+            raise SystemExit("Chromium을 찾지 못했습니다. CHROMIUM=<경로> 로 지정하세요.")
+        shutil.rmtree(self.profile, ignore_errors=True)
+        self.profile.mkdir(parents=True)
+        port = free_port()
+        self.proc = subprocess.Popen(
+            [binary, "--headless=new", f"--remote-debugging-port={port}", f"--user-data-dir={self.profile}",
+             "--no-first-run", "--no-default-browser-check", "--disable-gpu", "about:blank"],
+            stdout=DEVNULL, stderr=DEVNULL)
+        page = None
+        for _ in range(150):
+            try:
+                targets = json.load(urllib.request.urlopen(f"http://127.0.0.1:{port}/json/list", timeout=1))
+                page = next((t for t in targets if t["type"] == "page"), None)
+                if page:
+                    break
+            except Exception:
+                pass
+            time.sleep(0.2)
+        if not page:
+            raise RuntimeError("Chromium 페이지에 연결하지 못했습니다")
+        self.ws = WS(page["webSocketDebuggerUrl"])
+        for dom in ("Page", "Runtime", "Log"):
+            self.call(f"{dom}.enable")
+        return self
+
+    def call(self, method: str, **params):
+        self.id += 1
+        my = self.id
+        self.ws.send(json.dumps({"id": my, "method": method, "params": params}))
+        while True:
+            m = json.loads(self.ws.recv())
+            if m.get("id") == my:
+                if "error" in m:
+                    raise RuntimeError(f"{method}: {m['error']}")
+                return m.get("result", {})
+            if "method" in m:
+                self.events.append(m)
+
+    def js(self, expr: str):
+        r = self.call("Runtime.evaluate", expression=expr, returnByValue=True, awaitPromise=True)
+        if "exceptionDetails" in r:
+            d = r["exceptionDetails"]
+            raise RuntimeError(f"JS 오류: {d.get('text')} {d.get('exception', {}).get('description')}")
+        return r["result"].get("value")
+
+    def wait(self, expr: str, timeout: float = 5.0):
+        end = time.time() + timeout
+        while time.time() < end:
+            v = self.js(expr)
+            if v:
+                return v
+            time.sleep(0.1)
+        return self.js(expr)
+
+    def goto(self, url: str) -> None:
+        self.call("Page.navigate", url=url)
+        self.wait("document.readyState === 'complete' && !!document.querySelector('#list')", 10)
+
+    def reload(self) -> None:
+        self.js("window.__old = true")
+        self.call("Page.reload", ignoreCache=True)
+        self.wait("!window.__old && document.readyState === 'complete'", 10)
+
+    def viewport(self, width: int, height: int = 900, dark: bool = False) -> None:
+        self.call("Emulation.setDeviceMetricsOverride", width=width, height=height, deviceScaleFactor=1, mobile=False)
+        self.call("Emulation.setEmulatedMedia", features=[{"name": "prefers-color-scheme", "value": "dark" if dark else "light"}])
+
+    def key(self, key: str, code: str, vk: int) -> None:
+        for t in ("keyDown", "keyUp"):
+            self.call("Input.dispatchKeyEvent", type=t, key=key, code=code, windowsVirtualKeyCode=vk)
+
+    def shot(self, name: str) -> Path:
+        data = self.call("Page.captureScreenshot", format="png", captureBeyondViewport=True)["data"]
+        p = WORK / name
+        p.write_bytes(base64.b64decode(data))
+        return p
+
+    def errors(self) -> list[str]:
+        out = []
+        for e in self.events:
+            if e["method"] == "Runtime.exceptionThrown":
+                d = e["params"]["exceptionDetails"]
+                out.append(d.get("exception", {}).get("description") or d.get("text", ""))
+            elif e["method"] == "Log.entryAdded" and e["params"]["entry"]["level"] == "error":
+                out.append(e["params"]["entry"].get("text", ""))
+            elif e["method"] == "Runtime.consoleAPICalled" and e["params"]["type"] == "error":
+                out.append(" ".join(str(a.get("value", a.get("description", ""))) for a in e["params"]["args"]))
+        return out
+
+    def close(self) -> None:
+        stop(self.proc)
+
+
+# 페이지 안에서 쓰는 도우미
+HELPERS = """
+window.T = {
+  add(name, price = '', qty = '1') {
+    const f = document.querySelector('#add-form');
+    document.querySelector('#new-name').value = name;
+    document.querySelector('#new-price').value = price;
+    document.querySelector('#new-qty').value = qty;
+    f.requestSubmit();
+  },
+  names() { return [...document.querySelectorAll('#list .item .name')].map(b => b.textContent); },
+  li(name) { return [...document.querySelectorAll('#list .item')].find(li => li.querySelector('.name')?.textContent === name); },
+  sort(v) { const s = document.querySelector('#sort'); s.value = v; s.dispatchEvent(new Event('change')); },
+  store() { return JSON.parse(localStorage.getItem('std07.shopping.v1')); },
+};
+true
+"""
+
+
+def main() -> int:
+    WORK.mkdir(parents=True, exist_ok=True)
+    results: list[tuple[bool, str, str]] = []
+
+    def check(name: str, ok, evidence) -> None:
+        results.append((bool(ok), name, str(evidence)))
+
+    port = free_port()
+    server = subprocess.Popen([sys.executable, "-m", "http.server", str(port), "--bind", "127.0.0.1"],
+                              cwd=ROOT, stdout=DEVNULL, stderr=DEVNULL)
+    b = Browser()
+    try:
+        wait_http(f"http://127.0.0.1:{port}/")
+        b.launch()
+        b.viewport(1000)
+        b.goto(f"http://127.0.0.1:{port}/")
+        b.js(HELPERS)
+
+        check("처음엔 빈 목록 안내", b.js("!document.querySelector('#empty').hidden && T.names().length === 0"), b.js("T.names()"))
+
+        b.js("T.add('우유', '3,200', '2'); T.add('계란', '6900원'); T.add('바나나', ''); T.add('Apple', '₩1500'); T.add('감자', '4500', '3')")
+        names = b.js("T.names()")
+        check("추가 → 추가한 순으로 표시", names == ["우유", "계란", "바나나", "Apple", "감자"], names)
+        check("가격 표기 해석(3,200 / 6900원 / ₩1500)",
+              b.js("JSON.stringify(T.store().items.map(i => i.price))") == "[3200,6900,null,1500,4500]",
+              b.js("JSON.stringify(T.store().items.map(i => [i.name, i.price, i.qty]))"))
+        check("입력칸 비움·포커스 복귀",
+              b.js("document.querySelector('#new-name').value === '' && document.activeElement.id === 'new-name' && document.querySelector('#new-qty').value === '1'"),
+              b.js("document.activeElement.id"))
+
+        b.js("T.add('   ')")
+        check("빈 이름은 막고 안내", b.js("!document.querySelector('#form-error').hidden && T.names().length === 5"),
+              b.js("document.querySelector('#form-error').textContent"))
+        b.js("T.add('두부', '천원')")
+        check("숫자 아닌 가격은 막고 안내", b.js("T.names().length === 5 && document.querySelector('#form-error').textContent.includes('가격')"),
+              b.js("document.querySelector('#form-error').textContent"))
+        b.js("T.add('두부', '1200')")
+        check("정상 입력 후 오류 문구 사라짐", b.js("document.querySelector('#form-error').hidden && T.names().length === 6"), b.js("T.names()"))
+
+        summary = b.js("document.querySelector('#summary').textContent")
+        # 3200*2 + 6900 + 1500 + 4500*3 + 1200 = 29500, 바나나 가격 미정
+        check("요약: 담은 수·남은 금액·가격 미정", "0/6 담음" in summary and "29,500원" in summary and "가격 미정 1개" in summary, summary)
+
+        b.js("T.sort('name')")
+        names = b.js("T.names()")
+        check("가나다순", names[:5] == ["감자", "계란", "두부", "바나나", "우유"], names)
+        b.js("T.sort('priceAsc')")
+        names = b.js("T.names()")
+        check("가격 낮은 순(미정은 맨 뒤)", names == ["두부", "Apple", "우유", "감자", "계란", "바나나"], names)
+        b.js("T.sort('priceDesc')")
+        names = b.js("T.names()")
+        check("가격 높은 순(미정은 맨 뒤)", names == ["계란", "감자", "우유", "Apple", "두부", "바나나"], names)
+
+        b.js("T.li('계란').querySelector('.check').click()")
+        names = b.js("T.names()")
+        check("체크 → 줄긋기 + 아래로", names[-1] == "계란" and b.js("T.li('계란').classList.contains('done')"), names)
+        summary = b.js("document.querySelector('#summary').textContent")
+        check("체크하면 남은 금액에서 빠짐", "1/6 담음" in summary and "22,600원" in summary, summary)
+        b.js("const c = document.querySelector('#checked-last'); c.click()")
+        check("'체크한 항목 아래로' 끄면 정렬대로", b.js("T.names()[0]") == "계란", b.js("T.names()"))
+        b.js("document.querySelector('#checked-last').click()")
+
+        # 제자리 편집: 가격 버튼 → 입력칸 → 값 입력 → Enter
+        b.js("T.li('바나나').querySelector('.price').click()")
+        b.wait("document.activeElement.classList.contains('edit-input')")
+        b.call("Input.insertText", text="2,500")
+        b.key("Enter", "Enter", 13)
+        check("가격 편집(Enter 저장) 후 다시 정렬", b.js("T.store().items.find(i => i.name === '바나나').price") == 2500
+              and b.js("T.names()[2]") == "바나나", b.js("T.names()"))
+
+        b.js("T.li('두부').querySelector('.name').click()")
+        b.wait("document.activeElement.classList.contains('edit-input')")
+        b.call("Input.insertText", text="순두부")
+        b.key("Escape", "Escape", 27)
+        check("편집 중 Esc는 취소", "두부" in b.js("T.names()") and "순두부" not in b.js("T.names()"), b.js("T.names()"))
+
+        b.js("T.li('감자').querySelector('.qty').click()")
+        b.wait("document.activeElement.classList.contains('edit-input')")
+        b.call("Input.insertText", text="abc")
+        b.js("document.activeElement.blur()")
+        check("잘못된 수량은 바꾸지 않고 알림", b.js("T.store().items.find(i => i.name === '감자').qty") == 3
+              and not b.js("document.querySelector('#toast').hidden"), b.js("document.querySelector('#toast-msg').textContent"))
+
+        b.js("T.li('우유').querySelector('.delete').click()")
+        check("삭제 + 되돌리기 알림", "우유" not in b.js("T.names()") and b.js("!document.querySelector('#toast-undo').hidden"),
+              b.js("document.querySelector('#toast-msg').textContent"))
+        b.js("document.querySelector('#toast-undo').click()")
+        check("되돌리기 → 원래 자리로", b.js("T.store().items.map(i => i.name)[0]") == "우유", b.js("T.store().items.map(i => i.name)"))
+
+        b.js("T.li('Apple').querySelector('.check').click()")
+        b.js("document.querySelector('#clear-checked').click()")
+        names = b.js("T.names()")
+        check("체크한 항목 한꺼번에 지우기", "계란" not in names and "Apple" not in names and len(names) == 4, names)
+        check("다 지우면 버튼 비활성", b.js("document.querySelector('#clear-checked').disabled"), "disabled")
+
+        before = b.js("JSON.stringify(T.store())")
+        b.reload()
+        b.js(HELPERS)
+        check("새로고침해도 목록·정렬 유지", b.js("JSON.stringify(T.store())") == before and b.js("document.querySelector('#sort').value") == "priceDesc",
+              b.js("T.names()"))
+
+        b.js("T.add('<img src=x onerror=window.__xss=1>', '100')")
+        time.sleep(0.3)
+        check("이름의 HTML은 글자로만 표시", not b.js("!!window.__xss") and b.js("!document.querySelector('#list img')"), "img 태그 없음")
+
+        b.js("localStorage.setItem('std07.shopping.v1', '{망가진 json'); true")
+        b.reload()
+        b.js(HELPERS)
+        check("저장값이 깨져도 빈 목록으로 시작", b.js("T.names().length === 0 && !document.querySelector('#empty').hidden"), b.js("T.names()"))
+
+        # 화면 모양: 데스크톱 라이트·모바일 다크
+        b.js("['양파','대파 한 단','삼겹살','두부'].forEach((n,i) => T.add(n, String((i+1)*2300), String(i%2+1))); T.li('양파').querySelector('.check').click(); true")
+        b.js("window.scrollTo(0,0)")
+        b.viewport(1000, 700)
+        shots = [b.shot("desktop-light.png")]
+        b.viewport(390, 760, dark=True)
+        overflow = b.js("document.documentElement.scrollWidth > window.innerWidth")
+        check("모바일 폭(390px)에서 가로 넘침 없음", not overflow, f"scrollWidth={b.js('document.documentElement.scrollWidth')}")
+        shots.append(b.shot("mobile-dark.png"))
+
+        errs = b.errors()
+        check("콘솔 오류·예외 없음", not errs, errs or "없음")
+    finally:
+        b.close()
+        stop(server)
+
+    failed = [r for r in results if not r[0]]
+    for ok, name, ev in results:
+        print(f"{'통과' if ok else '실패'}  {name}" + ("" if ok else f"\n      ↳ {ev}"))
+    print(f"\n{len(results) - len(failed)}/{len(results)} 통과 · 스크린샷: {WORK}")
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
