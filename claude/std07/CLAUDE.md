@@ -46,7 +46,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ### 작업 기록
 
-- **2026-11-27 Playwright 기능 테스트(53개).** Playwright MCP 플러그인은 Google Chrome을 찾다 실패했다(arm64용 Chrome 없음). 플러그인 캐시의 `.mcp.json`에 `--browser chromium --executable-path /usr/bin/chromium`을 넣었다(원본은 `.mcp.json.orig`, 플러그인을 업데이트하면 되돌아갈 수 있다). 당장은 플러그인이 받아 둔 Playwright 라이브러리를 node 스크립트로 직접 돌렸다. 이 스크립트는 npm 의존성이라 저장소에 넣지 않았다. node는 nvm(`~/.nvm`)으로 설치되어 있다.
+- **2026-11-27 Playwright 기능 테스트(53개).** Playwright MCP 플러그인은 Google Chrome을 찾다 실패했다(arm64용 Chrome 없음). 한때 플러그인 캐시의 `.mcp.json`에 chromium 경로를 넣었다가, 같은 날 Google Chrome arm64 정식판(158)을 공식 apt 저장소(`/etc/apt/sources.list.d/google-chrome.sources`)로 설치하고 원래 설정으로 되돌렸다. 당장은 플러그인이 받아 둔 Playwright 라이브러리를 node 스크립트로 직접 돌렸다. 이 스크립트는 npm 의존성이라 저장소에 넣지 않았다. node는 nvm(`~/.nvm`)으로 설치되어 있다.
 - 잡은 버그와 처리:
   1. Space로 체크하면 포커스가 사라져 키보드로 이어서 조작할 수 없었다 → 포커스 유지.
   2. Enter로 편집을 마쳐도 포커스가 사라졌다 → 같은 칸 버튼으로.
@@ -92,6 +92,6 @@ git 루트는 두 단계 위(`../..`, `AI-projects`)이고 원격은 공개 GitH
 
 ## 이 환경 (Raspberry Pi, Linux)
 
-- 있는 것: **Python 3.13**, **curl**, **chromium·firefox**.
+- 있는 것: **Python 3.13**, **curl**, **chromium·firefox**, **Google Chrome**(`/opt/google/chrome/chrome`, 2026-11-27 설치 — Playwright MCP 플러그인이 기본으로 이것을 쓴다).
 - 없는 것: **jq**(JSON은 `python3 -m json.tool`로 다룬다). node·npx는 nvm(`~/.nvm`)으로 깔려 있지만 기본 PATH에 없을 수 있고, 앱·검증 스크립트는 여전히 node에 기대지 않는다(Playwright 플러그인 실행용).
 - playwright·selenium이 없다. 화면 확인을 자동화하려면 std04의 `tools/check_browser_step*.py`처럼 표준 라이브러리로 CDP를 직접 다룬다.
