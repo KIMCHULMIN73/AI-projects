@@ -30,9 +30,12 @@
   };
 
   let state = load();
-  let undoEntries = null; // [{ item, index }] — 마지막 삭제분
+  // 알림이 떠 있는 동안 지운 묶음들(지운 순서대로). 묶음 = [{ item, index }].
+  // 연달아 지워도 되돌리기 한 번에 전부 되살린다.
+  let undoBatches = [];
   let toastTimer = 0;
-  let flashId = null;     // 방금 추가한 항목 — 한 번 반짝이게
+  let flashId = null;          // 방금 추가한 항목 — 한 번 반짝이게
+  let focusAfterRender = null; // { id, action } — 다시 그린 뒤 포커스를 둘 곳(지정하지 않으면 원래 자리)
 
   // ---------- 저장 ----------
 
@@ -136,17 +139,36 @@
 
   // ---------- 화면 ----------
 
+  // 목록은 통째로 다시 그리므로, 그 전에 목록 안의 포커스 위치를 기억했다가 되돌린다.
+  // 이렇게 하지 않으면 Space로 체크하거나 Enter로 편집을 마칠 때마다 포커스가 사라져
+  // 키보드로는 이어서 조작할 수 없다.
+  function currentFocus() {
+    const a = document.activeElement;
+    if (!a || !els.list.contains(a) || !a.dataset.action) return null;
+    const li = a.closest('.item');
+    return { id: Number(li.dataset.id), action: a.dataset.action, index: [...els.list.children].indexOf(li) };
+  }
+
+  function restoreFocus(want) {
+    if (!want) return;
+    let li = els.list.querySelector(`[data-id="${want.id}"]`);
+    // 그 항목이 지워졌으면 같은 자리(없으면 마지막)의 항목으로, 목록이 비었으면 입력칸으로.
+    if (!li && want.index >= 0 && els.list.children.length) {
+      li = els.list.children[Math.min(want.index, els.list.children.length - 1)];
+    }
+    const target = li && (li.querySelector(`[data-action="${want.action}"]`) || li.querySelector('[data-action]'));
+    (target || els.name).focus();
+  }
+
   function render() {
+    renderQueued = false;
+    const want = focusAfterRender || currentFocus();
+    focusAfterRender = null;
+
     const items = sortedItems();
     els.list.replaceChildren(...items.map(renderItem));
-    els.empty.hidden = items.length > 0;
-
-    els.sort.value = state.sort;
-    els.checkedLast.checked = state.checkedLast;
-    const checkedCount = state.items.filter((it) => it.checked).length;
-    els.clearChecked.disabled = checkedCount === 0;
-
-    renderSummary(checkedCount);
+    restoreFocus(want);
+    renderMeta();
 
     if (flashId !== null) {
       const li = els.list.querySelector(`[data-id="${flashId}"]`);
@@ -156,6 +178,45 @@
       }
       flashId = null;
     }
+  }
+
+  // 목록 밖의 표시(빈 목록 안내·정렬·버튼 상태·요약)만 갱신한다.
+  function renderMeta() {
+    els.empty.hidden = state.items.length > 0;
+    els.sort.value = state.sort;
+    els.checkedLast.checked = state.checkedLast;
+    const checkedCount = state.items.filter((it) => it.checked).length;
+    els.clearChecked.disabled = checkedCount === 0;
+
+    renderSummary(checkedCount);
+  }
+
+  // 편집칸에서 포커스가 빠져 저장할 때는 목록을 바로 다시 그리지 않는다. 사용자가 다른 항목의
+  // 체크박스·버튼을 누르는 중이면 그 버튼이 사라져 클릭이 씹히기 때문이다.
+  // 누르던 버튼에서 손을 뗀 뒤(클릭이 처리된 뒤)에 다시 그린다.
+  let pointerIsDown = false;
+  let renderQueued = false;
+  document.addEventListener('pointerdown', () => { pointerIsDown = true; }, true);
+  const pointerReleased = () => {
+    pointerIsDown = false;
+    if (renderQueued) setTimeout(flushRender, 0);
+  };
+  document.addEventListener('pointerup', pointerReleased, true);
+  document.addEventListener('pointercancel', pointerReleased, true);
+
+  function renderSoon() {
+    renderQueued = true;
+    if (!pointerIsDown) setTimeout(flushRender, 0);
+  }
+
+  function flushRender() {
+    if (!renderQueued) return;
+    // 그 사이 다른 칸 편집을 시작했으면 건드리지 않는다. 그 편집을 마칠 때 다시 그린다.
+    if (document.activeElement && document.activeElement.classList.contains('edit-input')) {
+      renderQueued = false;
+      return;
+    }
+    render();
   }
 
   function renderSummary(checkedCount) {
@@ -254,28 +315,38 @@
     return false;
   }
 
-  function removeItems(ids, message) {
+  function removeItems(ids) {
     const entries = [];
     state.items.forEach((item, index) => {
       if (ids.includes(item.id)) entries.push({ item, index });
     });
     if (entries.length === 0) return;
     state.items = state.items.filter((it) => !ids.includes(it.id));
-    undoEntries = entries;
+    if (els.toast.hidden) undoBatches = [];
+    undoBatches.push(entries);
     commit();
-    showToast(message, true);
+
+    const count = undoBatches.reduce((n, b) => n + b.length, 0);
+    showToast(count === 1 ? `'${entries[0].item.name}'을(를) 지웠습니다.` : `${count}개를 지웠습니다.`, true);
   }
 
   function undoRemove() {
-    if (!undoEntries) return;
-    // 원래 자리(앞쪽부터)에 다시 끼워 넣는다. 다른 탭에서 이미 되살렸으면 중복을 만들지 않는다.
-    for (const { item, index } of undoEntries) {
-      if (findItem(item.id)) continue;
-      state.items.splice(Math.min(index, state.items.length), 0, item);
-      state.nextId = Math.max(state.nextId, item.id + 1);
+    if (undoBatches.length === 0) return;
+    // 나중에 지운 묶음부터 거꾸로, 묶음 안에서는 앞쪽부터 원래 자리에 끼워 넣는다.
+    // 지울 때 기록한 index는 그 시점 목록 기준이므로 이 순서여야 제자리로 돌아간다.
+    // 다른 탭에서 이미 되살렸으면 중복을 만들지 않는다.
+    let first = null;
+    for (const batch of [...undoBatches].reverse()) {
+      for (const { item, index } of batch) {
+        if (findItem(item.id)) continue;
+        state.items.splice(Math.min(index, state.items.length), 0, item);
+        state.nextId = Math.max(state.nextId, item.id + 1);
+        first = item;
+      }
     }
-    undoEntries = null;
+    undoBatches = [];
     hideToast();
+    if (first) focusAfterRender = { id: first.id, action: 'edit-name' };
     commit();
   }
 
@@ -296,12 +367,16 @@
       input.inputMode = 'numeric';
     }
     input.setAttribute('aria-label', btn.getAttribute('aria-label') || '');
+    // 다시 그린 뒤 이 값을 보고 같은 칸의 버튼으로 포커스를 돌려준다(currentFocus).
+    // 목록의 click 위임은 button만 보므로 입력칸에 붙여도 동작이 겹치지 않는다.
+    input.dataset.action = `edit-${field}`;
 
     let done = false;
-    const finish = (save) => {
+    // how: 'enter' | 'escape' | 'blur'
+    const finish = (how) => {
       if (done) return;
       done = true;
-      if (save) {
+      if (how !== 'escape') {
         const v = input.value;
         if (field === 'name') {
           const name = v.trim().slice(0, 60);
@@ -315,7 +390,14 @@
           if (!Number.isNaN(q)) item.qty = q;
           else showToast(`수량은 1~${MAX_QTY} 사이여야 합니다. 바꾸지 않았습니다.`, false);
         }
-        commit();
+        save();
+      }
+      if (how === 'blur') {
+        // 편집칸 자리만 새 버튼으로 바꾸고, 목록 전체(정렬 반영)는 클릭이 끝난 뒤 다시 그린다.
+        const fresh = renderItem(item).querySelector(`[data-action="edit-${field}"]`);
+        if (input.isConnected) input.replaceWith(fresh);
+        renderMeta();
+        renderSoon();
       } else {
         render();
       }
@@ -324,10 +406,10 @@
     input.addEventListener('keydown', (e) => {
       // 한글 조합 중의 Enter는 글자 확정용이므로 무시한다.
       if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Enter') { e.preventDefault(); finish(true); }
-      else if (e.key === 'Escape') { e.preventDefault(); finish(false); }
+      if (e.key === 'Enter') { e.preventDefault(); finish('enter'); }
+      else if (e.key === 'Escape') { e.preventDefault(); finish('escape'); }
     });
-    input.addEventListener('blur', () => finish(true));
+    input.addEventListener('blur', () => finish('blur'));
 
     btn.replaceWith(input);
     input.focus();
@@ -338,13 +420,13 @@
 
   function showToast(message, withUndo) {
     clearTimeout(toastTimer);
-    if (!withUndo) undoEntries = null;
+    if (!withUndo) undoBatches = [];
     els.toastMsg.textContent = message;
     els.toastUndo.hidden = !withUndo;
     els.toast.hidden = false;
     toastTimer = setTimeout(() => {
       hideToast();
-      undoEntries = null;
+      undoBatches = [];
     }, UNDO_MS);
   }
 
@@ -397,7 +479,7 @@
     const item = findItem(Number(btn.closest('.item').dataset.id));
     if (!item) return;
     switch (btn.dataset.action) {
-      case 'delete': removeItems([item.id], `'${item.name}'을(를) 지웠습니다.`); break;
+      case 'delete': removeItems([item.id]); break;
       case 'edit-name': startEdit(btn, item, 'name'); break;
       case 'edit-qty': startEdit(btn, item, 'qty'); break;
       case 'edit-price': startEdit(btn, item, 'price'); break;
@@ -416,7 +498,9 @@
 
   els.clearChecked.addEventListener('click', () => {
     const ids = state.items.filter((it) => it.checked).map((it) => it.id);
-    removeItems(ids, `체크한 ${ids.length}개를 지웠습니다.`);
+    removeItems(ids);
+    // 다 지우면 이 버튼이 비활성이 되어 포커스를 잃으므로 입력칸으로 옮긴다.
+    if (els.clearChecked.disabled && document.activeElement === els.clearChecked) els.name.focus();
   });
 
   els.toastUndo.addEventListener('click', undoRemove);

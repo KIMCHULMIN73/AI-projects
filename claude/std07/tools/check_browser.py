@@ -191,9 +191,18 @@ class Browser:
         self.call("Emulation.setDeviceMetricsOverride", width=width, height=height, deviceScaleFactor=1, mobile=False)
         self.call("Emulation.setEmulatedMedia", features=[{"name": "prefers-color-scheme", "value": "dark" if dark else "light"}])
 
-    def key(self, key: str, code: str, vk: int) -> None:
-        for t in ("keyDown", "keyUp"):
-            self.call("Input.dispatchKeyEvent", type=t, key=key, code=code, windowsVirtualKeyCode=vk)
+    def key(self, key: str, code: str, vk: int, text: str | None = None) -> None:
+        extra = {"text": text} if text else {}
+        self.call("Input.dispatchKeyEvent", type="keyDown", key=key, code=code, windowsVirtualKeyCode=vk, **extra)
+        self.call("Input.dispatchKeyEvent", type="keyUp", key=key, code=code, windowsVirtualKeyCode=vk)
+
+    def mouse_click(self, selector_js: str) -> None:
+        """진짜 마우스 누름·뗌을 보낸다. element.click()과 달리 포커스 이동(blur)이 누름과 뗌 사이에 일어난다."""
+        x, y = self.js(f"(() => {{ const r = ({selector_js}).getBoundingClientRect(); return [r.x + r.width / 2, r.y + r.height / 2]; }})()")
+        self.call("Input.dispatchMouseEvent", type="mouseMoved", x=x, y=y)
+        self.call("Input.dispatchMouseEvent", type="mousePressed", x=x, y=y, button="left", clickCount=1)
+        self.call("Input.dispatchMouseEvent", type="mouseReleased", x=x, y=y, button="left", clickCount=1)
+        time.sleep(0.1)
 
     def shot(self, name: str) -> Path:
         data = self.call("Page.captureScreenshot", format="png", captureBeyondViewport=True)["data"]
@@ -324,6 +333,38 @@ def main() -> int:
               b.js("document.querySelector('#toast-msg').textContent"))
         b.js("document.querySelector('#toast-undo').click()")
         check("되돌리기 → 원래 자리로", b.js("T.store().items.map(i => i.name)[0]") == "우유", b.js("T.store().items.map(i => i.name)"))
+
+        # ── 2026-11-27 Playwright 테스트에서 잡은 버그의 회귀 점검 ──
+        focus_item = "document.activeElement.closest('.item')?.querySelector('.name')?.textContent ?? document.activeElement.tagName"
+        b.js("T.li('바나나').querySelector('.check').focus()")
+        b.key(" ", "Space", 32, text=" ")
+        check("Space로 체크한 뒤 포커스가 그 항목에 남음", b.js(focus_item) == "바나나" and b.js("T.li('바나나').querySelector('.check').checked"),
+              b.js(focus_item))
+        b.key(" ", "Space", 32, text=" ")
+        check("이어서 Space → 체크 해제", not b.js("T.li('바나나').querySelector('.check').checked"), "checked")
+
+        b.js("T.li('두부').querySelector('.name').click()")
+        b.wait("document.activeElement.classList.contains('edit-input')")
+        b.key("Enter", "Enter", 13)
+        check("편집을 Enter로 마친 뒤 포커스가 그 칸의 버튼으로", b.js(focus_item) == "두부"
+              and b.js("document.activeElement.dataset.action") == "edit-name", b.js(focus_item))
+
+        # 앞 점검이 실패해 체크된 채로 남았으면 이 점검이 거짓 통과하므로, 먼저 해제 상태로 맞춘다.
+        b.js("{ const c = T.li('바나나').querySelector('.check'); if (c.checked) c.click(); } true")
+        b.js("T.li('우유').querySelector('.name').click()")
+        b.wait("document.activeElement.classList.contains('edit-input')")
+        before = b.js("T.store().items.find(i => i.name === '바나나').checked")
+        b.mouse_click("T.li('바나나').querySelector('.check')")
+        after = b.js("T.store().items.find(i => i.name === '바나나').checked")
+        check("편집 중 다른 항목 체크박스를 한 번 눌러 체크", before is False and after is True, {"전": before, "후": after})
+        b.mouse_click("T.li('바나나').querySelector('.check')")
+
+        order = b.js("T.store().items.map(i => i.name)")
+        b.js("T.li('바나나').querySelector('.delete').click(); T.li('감자').querySelector('.delete').click()")
+        msg = b.js("document.querySelector('#toast-msg').textContent")
+        b.js("document.querySelector('#toast-undo').click()")
+        check("연달아 2개 지운 뒤 되돌리기 → 둘 다 원래 자리로", b.js("T.store().items.map(i => i.name)") == order and "2개" in msg,
+              [msg, b.js("T.store().items.map(i => i.name)")])
 
         b.js("T.li('Apple').querySelector('.check').click()")
         b.js("document.querySelector('#clear-checked').click()")

@@ -152,16 +152,20 @@ button { cursor: pointer; }
 
 /* 되돌리기 알림 */
 .toast {
-  position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%);
+  /* left:50% + transform으로 가운데 두면 폭이 화면 절반으로 묶여 글자가 깨진다.
+     양옆을 16px씩 띄우고 내용 폭(fit-content)만큼 가운데 놓는다. */
+  position: fixed; left: 16px; right: 16px; bottom: 24px;
+  width: fit-content; margin: 0 auto;
   display: flex; align-items: center; gap: 14px;
   padding: 10px 12px 10px 16px; border-radius: 12px;
   background: var(--text); color: var(--bg); box-shadow: 0 6px 24px rgb(0 0 0 / 0.2);
-  font-size: 0.92rem; max-width: calc(100% - 32px);
+  font-size: 0.92rem;
 }
 .toast[hidden] { display: none; }
 .toast button {
   padding: 4px 10px; border: 0; border-radius: 8px;
   background: color-mix(in srgb, var(--bg) 18%, transparent); color: inherit;
   font-weight: 700; text-decoration: underline; text-underline-offset: 3px;
+  white-space: nowrap; flex-shrink: 0;
 }
 .toast button[hidden] { display: none; }
