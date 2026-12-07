@@ -1,2 +1,5 @@
 # Supabase 연결 설정(프로젝트 주소·publishable 키). 형식은 config.example.js.
 config.js
+
+# Vercel 빌드 결과(build.sh)
+dist/

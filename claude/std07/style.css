@@ -162,6 +162,8 @@ button { cursor: pointer; }
 
 .empty { margin: 28px 0; text-align: center; color: var(--muted); }
 .hint { margin: 14px 2px 0; color: var(--muted); font-size: 0.82rem; }
+.hint.who { margin-top: 4px; font-size: 0.75rem; opacity: 0.8; }
+.hint.who:empty { display: none; }
 
 /* 되돌리기 알림 */
 .toast {

@@ -5,8 +5,9 @@
 
 빈 포트에 정적 서버를 띄우고, 새 프로필의 headless Chromium을 CDP로 조종해
 추가·체크·정렬·검색·편집·삭제·되돌리기·새로고침 후 유지·localStorage 이전 데이터 옮기기를 확인한다.
-데이터는 Supabase의 점검 전용 테이블 shopping_items_test(?table=test)에만 쓴다 — 시작할 때 비운다.
-실제 목록(shopping_items)은 건드리지 않는다. config.js가 있어야 한다. 표준 라이브러리만 쓴다.
+새 프로필이라 앱이 익명 계정을 새로 만들고, RLS 때문에 그 계정의 행만 보고 고친다 — 다른 사람의
+목록은 건드리지 않는다. 끝나면 이 계정의 행을 지운다(익명 계정 자체는 Supabase에 남는다).
+익명 로그인·사용자별 분리·토큰 갱신도 점검한다. config.js가 있어야 한다. 표준 라이브러리만 쓴다.
 스크린샷과 임시 프로필은 저장소 밖(임시 폴더)에 쓴다. 실패가 하나라도 있으면 종료 코드 1.
 """
 
@@ -228,7 +229,7 @@ class Browser:
         stop(self.proc)
 
 
-# 페이지 안에서 쓰는 도우미. DB는 점검 전용 테이블(shopping_items_test)만 건드린다.
+# 페이지 안에서 쓰는 도우미. DB 요청은 앱과 같은 익명 세션(localStorage)으로 보낸다.
 HELPERS = """
 window.T = {
   add(name, price = '', qty = '1') {
@@ -243,11 +244,21 @@ window.T = {
   sort(v) { const s = document.querySelector('#sort'); s.value = v; s.dispatchEvent(new Event('change')); },
   search(v) { const s = document.querySelector('#search'); s.value = v; s.dispatchEvent(new Event('input')); },
   idle() { return document.body.dataset.loaded === 'true' && document.body.dataset.pending === '0'; },
+  auth() { return JSON.parse(localStorage.getItem('std07.auth.v1')); },
   async rest(method, q = '') {
     const c = window.STD07_SUPABASE;
-    const r = await fetch(`${c.url}/rest/v1/shopping_items_test${q}`, { method, headers: { apikey: c.key }, cache: 'no-store' });
+    const headers = { apikey: c.key, Authorization: `Bearer ${T.auth().access_token}` };
+    const r = await window.__realFetch(`${c.url}/rest/v1/shopping_items${q}`, { method, headers, cache: 'no-store' });
     return r.status === 204 ? null : r.json();
   },
+  // 로그인 없이 publishable 키만으로 읽어 본다.
+  async anonRead() {
+    const c = window.STD07_SUPABASE;
+    const r = await window.__realFetch(`${c.url}/rest/v1/shopping_items?select=*`, { headers: { apikey: c.key }, cache: 'no-store' });
+    let rows = null; try { rows = await r.json(); } catch {}
+    return { status: r.status, rows };
+  },
+  patchAuth(fields) { localStorage.setItem('std07.auth.v1', JSON.stringify(Object.assign(T.auth(), fields))); return true; },
   db() { return T.rest('GET', '?select=id,name,price,qty,checked&order=id'); },
   clear() { return T.rest('DELETE', '?id=gt.0'); },
   // 연결이 끊긴 상황을 흉내 낸다: T.offline = true 이면 앱의 fetch가 실패한다.
@@ -275,7 +286,7 @@ def main() -> int:
     server = subprocess.Popen([sys.executable, "-m", "http.server", str(port), "--bind", "127.0.0.1"],
                               cwd=ROOT, stdout=DEVNULL, stderr=DEVNULL)
     b = Browser()
-    url = f"http://127.0.0.1:{port}/?table=test"
+    url = f"http://127.0.0.1:{port}/"
 
     def settle(cond: str = "true", timeout: float = 10) -> None:
         """DB 쓰기가 끝나고 화면이 다시 그려질 때까지 기다린다."""
@@ -293,10 +304,20 @@ def main() -> int:
         b.viewport(1000)
         b.goto(url)
         b.js(HELPERS)
+        b.wait("document.body.dataset.loaded === 'true' || !document.querySelector('#retry').hidden", 15)
+        if not b.js("T.auth()"):
+            raise SystemExit("익명 로그인 세션이 만들어지지 않았습니다: "
+                             + b.js("document.querySelector('#status-msg').textContent"))
+        settle()
         b.js("T.clear()")
         fresh()
 
         check("처음엔 빈 목록 안내", b.js("!document.querySelector('#empty').hidden && T.names().length === 0"), b.js("T.names()"))
+        me = b.js("T.auth()") or {}
+        who = b.js("document.querySelector('#who').textContent")
+        check("처음 열면 익명 계정이 생기고 ID를 보여 줌", bool(me.get("user_id")) and me["user_id"][:8] in who, who)
+        anon = b.js("T.anonRead()")
+        check("로그인 없이 키만으로는 목록을 못 읽음", anon["status"] != 200 or anon["rows"] == [], anon)
 
         b.js("T.add('우유', '3,200', '2'); T.add('계란', '6900원'); T.add('바나나', ''); T.add('Apple', '₩1500'); T.add('감자', '4500', '3')")
         check("입력칸 바로 비움·포커스 복귀",
@@ -306,9 +327,32 @@ def main() -> int:
         names = b.js("T.names()")
         check("연달아 추가 → 추가한 순으로 표시", names == ["우유", "계란", "바나나", "Apple", "감자"], names)
         rows = b.js("T.db()")
-        check("DB(shopping_items_test)에 저장 + 가격 표기 해석(3,200 / 6900원 / ₩1500)",
+        check("DB에 저장 + 가격 표기 해석(3,200 / 6900원 / ₩1500)",
               [(r["name"], r["price"], r["qty"]) for r in rows]
               == [("우유", 3200, 2), ("계란", 6900, 1), ("바나나", None, 1), ("Apple", 1500, 1), ("감자", 4500, 3)], rows)
+
+        # 사용자별 분리: 세션을 치우고 열면 새 익명 계정 → 빈 목록. 원래 세션을 돌려놓으면 내 목록.
+        saved = b.js("localStorage.getItem('std07.auth.v1')")
+        b.js("localStorage.removeItem('std07.auth.v1'); true")
+        fresh()
+        other = (b.js("T.auth()") or {}).get("user_id")
+        check("다른 사용자(새 익명 계정)에게는 내 목록이 안 보임",
+              other and other != me["user_id"] and b.js("T.names()") == [] and b.js("T.db()") == [], [other, b.js("T.names()")])
+        b.js(f"localStorage.setItem('std07.auth.v1', {json.dumps(saved)}); true")
+        fresh()
+        check("원래 세션으로 돌아오면 내 목록", len(b.js("T.names()")) == 5, b.js("T.names()"))
+
+        old_token = b.js("T.auth().access_token")
+        b.js("T.patchAuth({ expires_at: 0 })")
+        fresh()
+        a = b.js("T.auth()")
+        check("만료된 토큰은 갱신해서 같은 계정으로 계속", a["user_id"] == me["user_id"] and a["access_token"] != old_token
+              and len(b.js("T.names()")) == 5, [a["user_id"][:8], b.js("T.names()")])
+        b.js("T.patchAuth({ access_token: 'broken.token.value' })")
+        fresh()
+        a = b.js("T.auth()")
+        check("거절된 토큰(401)은 갱신 뒤 다시 보냄", a["user_id"] == me["user_id"] and a["access_token"] != "broken.token.value"
+              and len(b.js("T.names()")) == 5, [a["user_id"][:8], b.js("T.names()")])
 
         b.js("T.add('   ')")
         check("빈 이름은 막고 안내", b.js("!document.querySelector('#form-error').hidden && T.names().length === 5"),
@@ -506,8 +550,13 @@ def main() -> int:
         check("모바일 폭(390px)에서 가로 넘침 없음", not overflow, f"scrollWidth={b.js('document.documentElement.scrollWidth')}")
         shots.append(b.shot("mobile-dark.png"))
 
+        # 401 두 번은 일부러 만든 것이다: '로그인 없이 읽기'(막혀야 정상)와 '거절된 토큰' 시험(갱신 전 첫 요청).
+        # 브라우저가 실패한 요청을 콘솔 오류로 찍으므로 이 둘만 빼고 본다.
         errs = b.errors()
-        check("콘솔 오류·예외 없음", not errs, errs or "없음")
+        expected = [e for e in errs if "status of 401" in e]
+        others = [e for e in errs if "status of 401" not in e]
+        check("콘솔 오류·예외 없음(일부러 만든 401 두 번 제외)", not others and len(expected) <= 2, errs or "없음")
+        b.js("T.clear()")  # 이 점검 계정의 행을 지운다
     finally:
         b.close()
         stop(server)

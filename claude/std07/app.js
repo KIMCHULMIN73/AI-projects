@@ -1,11 +1,13 @@
 'use strict';
 
 // 주말 장보기 리스트 — 품목은 Supabase의 shopping_items 테이블에 저장한다(REST + publishable 키).
-// 정렬 방식 같은 화면 설정만 이 브라우저의 localStorage에 둔다.
+// 처음 열 때 브라우저마다 익명 계정을 만들고(Supabase 익명 로그인), DB의 RLS가 자기 품목만 보여 준다.
+// 로그인 세션과 정렬 같은 화면 설정은 이 브라우저의 localStorage에 둔다.
 (() => {
   const OLD_KEY = 'std07.shopping.v1';               // 예전(localStorage 전용) 저장 형식 — 처음 열 때 DB로 옮긴다
   const MIGRATED_KEY = 'std07.shopping.v1.migrated'; // 옮긴 뒤 남겨 두는 원본 백업
   const PREFS_KEY = 'std07.prefs.v2';                // { sort, checkedLast }
+  const AUTH_KEY = 'std07.auth.v1';                  // 익명 로그인 세션 { access_token, refresh_token, expires_at, user_id }
   const SORTS = ['added', 'name', 'priceAsc', 'priceDesc'];
   const MAX_NAME = 60;
   const MAX_PRICE = 100_000_000;
@@ -13,9 +15,9 @@
   const UNDO_MS = 6000;
 
   const cfg = window.STD07_SUPABASE || {};
-  // ?table=test 는 자동 점검 전용 테이블(같은 구조). 그 밖의 값은 무시한다.
-  const TABLE = new URLSearchParams(location.search).get('table') === 'test' ? 'shopping_items_test' : 'shopping_items';
-  const COLS = 'id,name,price,qty,checked';
+  const BASE = String(cfg.url || '').replace(/\/+$/, '');
+  const TABLE = 'shopping_items';
+  const COLS = 'id,name,price,qty,checked'; // user_id는 DB가 기본값(auth.uid())으로 채운다
 
   const won = new Intl.NumberFormat('ko-KR');
   const collator = new Intl.Collator('ko', { numeric: true, sensitivity: 'base' });
@@ -41,6 +43,7 @@
     toast: $('#toast'),
     toastMsg: $('#toast-msg'),
     toastUndo: $('#toast-undo'),
+    who: $('#who'),
   };
 
   const prefs = loadPrefs();
@@ -94,18 +97,111 @@
     }
   }
 
+  // ---------- 익명 로그인(Supabase Auth REST) ----------
+
+  let session = null;      // 지금 쓰는 세션(localStorage AUTH_KEY와 같은 값)
+  let authPromise = null;  // 가입·갱신이 동시에 여러 번 일어나지 않게 하나로 묶는다
+  let sessionLost = false; // 갱신이 거절돼 새 익명 계정으로 다시 시작했는지(예전 목록은 다시 볼 수 없다)
+
+  function readSession() {
+    try {
+      const s = JSON.parse(localStorage.getItem(AUTH_KEY));
+      return s && s.access_token && s.refresh_token && s.user_id ? s : null;
+    } catch {
+      return null;
+    }
+  }
+
+  function storeSession(d) {
+    const s = {
+      access_token: d && d.access_token,
+      refresh_token: d && d.refresh_token,
+      expires_at: (d && d.expires_at) || Math.floor(Date.now() / 1000) + ((d && d.expires_in) || 3600),
+      user_id: d && d.user && d.user.id,
+    };
+    if (!s.access_token || !s.refresh_token || !s.user_id) throw new Error('로그인 응답이 올바르지 않습니다');
+    session = s;
+    try { localStorage.setItem(AUTH_KEY, JSON.stringify(s)); } catch { /* 저장 못 해도 이번 방문은 쓸 수 있다 */ }
+    return s;
+  }
+
+  async function authCall(path, body) {
+    const res = await fetch(`${BASE}/auth/v1/${path}`, {
+      method: 'POST',
+      headers: { apikey: cfg.key, 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+      cache: 'no-store',
+    });
+    let data = null;
+    try { data = await res.json(); } catch { /* 본문 없음 */ }
+    if (!res.ok) {
+      const err = new Error(`${res.status} ${(data && (data.msg || data.error_description || data.message)) || ''}`.trim());
+      err.status = res.status;
+      err.code = data && (data.error_code || data.code);
+      throw err;
+    }
+    return data;
+  }
+
+  // 쓸 수 있는 access token을 돌려준다. 세션이 없으면 익명 가입, 만료가 가깝거나 failedToken이
+  // 거절됐으면 갱신한다. 갱신 토큰은 한 번 쓰면 바뀌므로, 다른 탭이 먼저 갱신했을 수 있어
+  // 저장된 값을 다시 읽고 시작한다.
+  function getToken(failedToken) {
+    if (!authPromise) {
+      authPromise = (async () => {
+        const stored = readSession();
+        if (stored) session = stored;
+        const now = Date.now() / 1000;
+        if (session && session.access_token !== failedToken && session.expires_at - 60 > now) return session.access_token;
+        if (session) {
+          try {
+            return storeSession(await authCall('token?grant_type=refresh_token', { refresh_token: session.refresh_token })).access_token;
+          } catch (err) {
+            // 연결 문제·서버 오류면 그대로 실패시킨다(새 계정을 만들면 목록을 잃는다).
+            // 갱신 토큰 자체가 거절됐을 때만 새 익명 계정으로 다시 시작한다.
+            if (!err.status || err.status >= 500 || err.status === 429) throw err;
+            console.warn('[std07] 로그인 세션이 거절되어 새로 시작합니다:', err.message);
+            sessionLost = true;
+          }
+        }
+        return storeSession(await authCall('signup', {})).access_token;
+      })().finally(() => { authPromise = null; });
+    }
+    return authPromise;
+  }
+
+  function authErrorMessage(err) {
+    if (err.code === 'anonymous_provider_disabled') {
+      return '익명 로그인이 꺼져 있어 목록을 열 수 없습니다. (관리자: Supabase에서 Anonymous sign-ins를 켜 주세요)';
+    }
+    if (err.status === 429) return '요청이 너무 많습니다. 잠시 뒤에 다시 시도해 주세요.';
+    return '저장소(DB)에 연결하지 못했습니다. 인터넷 연결을 확인해 주세요.';
+  }
+
+  function renderWho() {
+    els.who.textContent = session
+      ? `목록은 이 브라우저에 연결돼 있습니다(브라우저 데이터를 지우면 다시 볼 수 없습니다) · ID ${session.user_id.slice(0, 8)}`
+      : '';
+  }
+
   // ---------- DB(Supabase REST) ----------
 
-  async function api(method, path, body, prefer) {
-    const headers = { apikey: cfg.key };
+  async function api(method, path, body, prefer, retried = false) {
+    const token = await getToken();
+    const headers = { apikey: cfg.key, Authorization: `Bearer ${token}` };
     if (body !== undefined) headers['Content-Type'] = 'application/json';
     if (prefer) headers.Prefer = prefer;
-    const res = await fetch(`${cfg.url.replace(/\/+$/, '')}/rest/v1/${TABLE}${path}`, {
+    const res = await fetch(`${BASE}/rest/v1/${TABLE}${path}`, {
       method,
       headers,
       body: body === undefined ? undefined : JSON.stringify(body),
       cache: 'no-store',
     });
+    // 토큰이 만료·폐기됐으면 한 번만 갱신하고 다시 보낸다.
+    if (res.status === 401 && !retried) {
+      await getToken(token);
+      return api(method, path, body, prefer, true);
+    }
     if (!res.ok) {
       let detail = '';
       try { detail = (await res.json()).message || ''; } catch { /* 본문 없음 */ }
@@ -176,8 +272,9 @@
       loadError = '';
     } catch (err) {
       console.warn('[std07] 목록을 받지 못함:', err.message);
-      loadError = '저장소(DB)에 연결하지 못했습니다. 인터넷 연결을 확인해 주세요.';
+      loadError = authErrorMessage(err);
     }
+    renderWho();
     renderStatus();
     renderSoon();
   }
@@ -708,8 +805,14 @@
   document.addEventListener('visibilitychange', () => { if (!document.hidden) syncIfIdle(); });
   window.addEventListener('focus', syncIfIdle);
 
-  // 다른 탭에서 정렬 설정을 바꾸면 따라간다.
+  // 다른 탭에서 정렬 설정을 바꾸면 따라간다. 로그인 세션이 바뀌면(다른 탭이 새로 가입) 목록도 다시 받는다.
   window.addEventListener('storage', (e) => {
+    if (e.key === AUTH_KEY) {
+      const before = session && session.user_id;
+      session = readSession();
+      if (session && session.user_id !== before && pending === 0) refresh();
+      return;
+    }
     if (e.key !== PREFS_KEY) return;
     Object.assign(state, loadPrefs());
     if (!isEditing()) render();
@@ -724,7 +827,8 @@
     const moved = await migrateLocal();
     lastSync = Date.now();
     await refresh();
-    if (moved > 0) showToast(`이 브라우저에 저장돼 있던 ${moved}개를 DB로 옮겼습니다.`, false);
+    if (sessionLost) showToast('로그인 정보가 만료되어 새 목록으로 시작합니다.', false);
+    else if (moved > 0) showToast(`이 브라우저에 저장돼 있던 ${moved}개를 DB로 옮겼습니다.`, false);
     else if (moved < 0) showToast('이 브라우저에 있던 이전 목록을 DB로 옮기지 못했습니다. 다음에 다시 시도합니다.', false);
   }
 
