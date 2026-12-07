@@ -4,7 +4,9 @@
     python3 -B tools/check_browser.py
 
 빈 포트에 정적 서버를 띄우고, 새 프로필의 headless Chromium을 CDP로 조종해
-추가·체크·정렬·편집·삭제·되돌리기·새로고침 후 유지를 확인한다. 표준 라이브러리만 쓴다.
+추가·체크·정렬·검색·편집·삭제·되돌리기·새로고침 후 유지·localStorage 이전 데이터 옮기기를 확인한다.
+데이터는 Supabase의 점검 전용 테이블 shopping_items_test(?table=test)에만 쓴다 — 시작할 때 비운다.
+실제 목록(shopping_items)은 건드리지 않는다. config.js가 있어야 한다. 표준 라이브러리만 쓴다.
 스크린샷과 임시 프로필은 저장소 밖(임시 폴더)에 쓴다. 실패가 하나라도 있으면 종료 코드 1.
 """
 
@@ -226,7 +228,7 @@ class Browser:
         stop(self.proc)
 
 
-# 페이지 안에서 쓰는 도우미
+# 페이지 안에서 쓰는 도우미. DB는 점검 전용 테이블(shopping_items_test)만 건드린다.
 HELPERS = """
 window.T = {
   add(name, price = '', qty = '1') {
@@ -239,8 +241,22 @@ window.T = {
   names() { return [...document.querySelectorAll('#list .item .name')].map(b => b.textContent); },
   li(name) { return [...document.querySelectorAll('#list .item')].find(li => li.querySelector('.name')?.textContent === name); },
   sort(v) { const s = document.querySelector('#sort'); s.value = v; s.dispatchEvent(new Event('change')); },
-  store() { return JSON.parse(localStorage.getItem('std07.shopping.v1')); },
+  search(v) { const s = document.querySelector('#search'); s.value = v; s.dispatchEvent(new Event('input')); },
+  idle() { return document.body.dataset.loaded === 'true' && document.body.dataset.pending === '0'; },
+  async rest(method, q = '') {
+    const c = window.STD07_SUPABASE;
+    const r = await fetch(`${c.url}/rest/v1/shopping_items_test${q}`, { method, headers: { apikey: c.key }, cache: 'no-store' });
+    return r.status === 204 ? null : r.json();
+  },
+  db() { return T.rest('GET', '?select=id,name,price,qty,checked&order=id'); },
+  clear() { return T.rest('DELETE', '?id=gt.0'); },
+  // 연결이 끊긴 상황을 흉내 낸다: T.offline = true 이면 앱의 fetch가 실패한다.
+  offline: false,
 };
+if (!window.__realFetch) {
+  window.__realFetch = window.fetch;
+  window.fetch = (...a) => T.offline ? Promise.reject(new TypeError('Failed to fetch (점검용 끊김)')) : window.__realFetch(...a);
+}
 true
 """
 
@@ -252,28 +268,47 @@ def main() -> int:
     def check(name: str, ok, evidence) -> None:
         results.append((bool(ok), name, str(evidence)))
 
+    if not (ROOT / "config.js").exists():
+        raise SystemExit("config.js가 없습니다. config.example.js를 복사해 Supabase 주소·키를 넣어 주세요.")
+
     port = free_port()
     server = subprocess.Popen([sys.executable, "-m", "http.server", str(port), "--bind", "127.0.0.1"],
                               cwd=ROOT, stdout=DEVNULL, stderr=DEVNULL)
     b = Browser()
+    url = f"http://127.0.0.1:{port}/?table=test"
+
+    def settle(cond: str = "true", timeout: float = 10) -> None:
+        """DB 쓰기가 끝나고 화면이 다시 그려질 때까지 기다린다."""
+        b.wait(f"T.idle() && ({cond})", timeout)
+        time.sleep(0.15)
+
+    def fresh(load_helpers: bool = True) -> None:
+        b.reload()
+        b.js(HELPERS)
+        settle()
+
     try:
         wait_http(f"http://127.0.0.1:{port}/")
         b.launch()
         b.viewport(1000)
-        b.goto(f"http://127.0.0.1:{port}/")
+        b.goto(url)
         b.js(HELPERS)
+        b.js("T.clear()")
+        fresh()
 
         check("처음엔 빈 목록 안내", b.js("!document.querySelector('#empty').hidden && T.names().length === 0"), b.js("T.names()"))
 
         b.js("T.add('우유', '3,200', '2'); T.add('계란', '6900원'); T.add('바나나', ''); T.add('Apple', '₩1500'); T.add('감자', '4500', '3')")
-        names = b.js("T.names()")
-        check("추가 → 추가한 순으로 표시", names == ["우유", "계란", "바나나", "Apple", "감자"], names)
-        check("가격 표기 해석(3,200 / 6900원 / ₩1500)",
-              b.js("JSON.stringify(T.store().items.map(i => i.price))") == "[3200,6900,null,1500,4500]",
-              b.js("JSON.stringify(T.store().items.map(i => [i.name, i.price, i.qty]))"))
-        check("입력칸 비움·포커스 복귀",
+        check("입력칸 바로 비움·포커스 복귀",
               b.js("document.querySelector('#new-name').value === '' && document.activeElement.id === 'new-name' && document.querySelector('#new-qty').value === '1'"),
               b.js("document.activeElement.id"))
+        settle("T.names().length === 5")
+        names = b.js("T.names()")
+        check("연달아 추가 → 추가한 순으로 표시", names == ["우유", "계란", "바나나", "Apple", "감자"], names)
+        rows = b.js("T.db()")
+        check("DB(shopping_items_test)에 저장 + 가격 표기 해석(3,200 / 6900원 / ₩1500)",
+              [(r["name"], r["price"], r["qty"]) for r in rows]
+              == [("우유", 3200, 2), ("계란", 6900, 1), ("바나나", None, 1), ("Apple", 1500, 1), ("감자", 4500, 3)], rows)
 
         b.js("T.add('   ')")
         check("빈 이름은 막고 안내", b.js("!document.querySelector('#form-error').hidden && T.names().length === 5"),
@@ -282,6 +317,7 @@ def main() -> int:
         check("숫자 아닌 가격은 막고 안내", b.js("T.names().length === 5 && document.querySelector('#form-error').textContent.includes('가격')"),
               b.js("document.querySelector('#form-error').textContent"))
         b.js("T.add('두부', '1200')")
+        settle("T.names().length === 6")
         check("정상 입력 후 오류 문구 사라짐", b.js("document.querySelector('#form-error').hidden && T.names().length === 6"), b.js("T.names()"))
 
         summary = b.js("document.querySelector('#summary').textContent")
@@ -298,9 +334,21 @@ def main() -> int:
         names = b.js("T.names()")
         check("가격 높은 순(미정은 맨 뒤)", names == ["계란", "감자", "우유", "Apple", "두부", "바나나"], names)
 
+        b.js("T.search('바')")
+        check("검색: 이름으로 거르기", b.js("T.names()") == ["바나나"], b.js("T.names()"))
+        b.js("T.search('APP')")
+        check("검색: 대소문자 무시", b.js("T.names()") == ["Apple"], b.js("T.names()"))
+        b.js("T.search('없는것')")
+        check("검색: 맞는 품목 없음 안내", b.js("T.names().length === 0 && !document.querySelector('#no-match').hidden && document.querySelector('#empty').hidden"),
+              b.js("document.querySelector('#no-match').textContent"))
+        b.js("T.search('')")
+        check("검색어 지우면 전체", len(b.js("T.names()")) == 6, b.js("T.names()"))
+
         b.js("T.li('계란').querySelector('.check').click()")
         names = b.js("T.names()")
         check("체크 → 줄긋기 + 아래로", names[-1] == "계란" and b.js("T.li('계란').classList.contains('done')"), names)
+        settle()
+        check("체크가 DB에 저장", b.js("T.db().then(r => r.find(i => i.name === '계란').checked)") is True, "checked")
         summary = b.js("document.querySelector('#summary').textContent")
         check("체크하면 남은 금액에서 빠짐", "1/6 담음" in summary and "22,600원" in summary, summary)
         b.js("const c = document.querySelector('#checked-last'); c.click()")
@@ -312,8 +360,9 @@ def main() -> int:
         b.wait("document.activeElement.classList.contains('edit-input')")
         b.call("Input.insertText", text="2,500")
         b.key("Enter", "Enter", 13)
-        check("가격 편집(Enter 저장) 후 다시 정렬", b.js("T.store().items.find(i => i.name === '바나나').price") == 2500
-              and b.js("T.names()[2]") == "바나나", b.js("T.names()"))
+        check("가격 편집(Enter 저장) 후 다시 정렬", b.js("T.names()[2]") == "바나나", b.js("T.names()"))
+        settle()
+        check("편집한 가격이 DB에 저장", b.js("T.db().then(r => r.find(i => i.name === '바나나').price)") == 2500, "price")
 
         b.js("T.li('두부').querySelector('.name').click()")
         b.wait("document.activeElement.classList.contains('edit-input')")
@@ -325,14 +374,25 @@ def main() -> int:
         b.wait("document.activeElement.classList.contains('edit-input')")
         b.call("Input.insertText", text="abc")
         b.js("document.activeElement.blur()")
-        check("잘못된 수량은 바꾸지 않고 알림", b.js("T.store().items.find(i => i.name === '감자').qty") == 3
+        settle()
+        check("잘못된 수량은 바꾸지 않고 알림", b.js("T.db().then(r => r.find(i => i.name === '감자').qty)") == 3
               and not b.js("document.querySelector('#toast').hidden"), b.js("document.querySelector('#toast-msg').textContent"))
+
+        b.js("T.li('감자').querySelector('.name').click()")
+        b.wait("document.activeElement.classList.contains('edit-input')")
+        b.call("Input.insertText", text="햇감자")
+        b.key("Enter", "Enter", 13)
+        settle()
+        check("이름 편집이 DB에 저장", "햇감자" in [r["name"] for r in b.js("T.db()")], b.js("T.names()"))
 
         b.js("T.li('우유').querySelector('.delete').click()")
         check("삭제 + 되돌리기 알림", "우유" not in b.js("T.names()") and b.js("!document.querySelector('#toast-undo').hidden"),
               b.js("document.querySelector('#toast-msg').textContent"))
+        settle()
+        check("삭제가 DB에 반영", "우유" not in [r["name"] for r in b.js("T.db()")], b.js("T.db()"))
         b.js("document.querySelector('#toast-undo').click()")
-        check("되돌리기 → 원래 자리로", b.js("T.store().items.map(i => i.name)[0]") == "우유", b.js("T.store().items.map(i => i.name)"))
+        settle()
+        check("되돌리기 → 원래 자리로(DB에서도 같은 id)", [r["name"] for r in b.js("T.db()")][0] == "우유", b.js("T.db()"))
 
         # ── 2026-11-27 Playwright 테스트에서 잡은 버그의 회귀 점검 ──
         focus_item = "document.activeElement.closest('.item')?.querySelector('.name')?.textContent ?? document.activeElement.tagName"
@@ -342,6 +402,7 @@ def main() -> int:
               b.js(focus_item))
         b.key(" ", "Space", 32, text=" ")
         check("이어서 Space → 체크 해제", not b.js("T.li('바나나').querySelector('.check').checked"), "checked")
+        settle()
 
         b.js("T.li('두부').querySelector('.name').click()")
         b.wait("document.activeElement.classList.contains('edit-input')")
@@ -351,44 +412,92 @@ def main() -> int:
 
         # 앞 점검이 실패해 체크된 채로 남았으면 이 점검이 거짓 통과하므로, 먼저 해제 상태로 맞춘다.
         b.js("{ const c = T.li('바나나').querySelector('.check'); if (c.checked) c.click(); } true")
+        settle()
         b.js("T.li('우유').querySelector('.name').click()")
         b.wait("document.activeElement.classList.contains('edit-input')")
-        before = b.js("T.store().items.find(i => i.name === '바나나').checked")
+        before = b.js("T.li('바나나').querySelector('.check').checked")
         b.mouse_click("T.li('바나나').querySelector('.check')")
-        after = b.js("T.store().items.find(i => i.name === '바나나').checked")
+        settle()
+        after = b.js("T.db().then(r => r.find(i => i.name === '바나나').checked)")
         check("편집 중 다른 항목 체크박스를 한 번 눌러 체크", before is False and after is True, {"전": before, "후": after})
         b.mouse_click("T.li('바나나').querySelector('.check')")
+        settle()
 
-        order = b.js("T.store().items.map(i => i.name)")
-        b.js("T.li('바나나').querySelector('.delete').click(); T.li('감자').querySelector('.delete').click()")
+        order = [r["name"] for r in b.js("T.db()")]
+        b.js("T.li('바나나').querySelector('.delete').click(); T.li('햇감자').querySelector('.delete').click()")
         msg = b.js("document.querySelector('#toast-msg').textContent")
+        settle()
         b.js("document.querySelector('#toast-undo').click()")
-        check("연달아 2개 지운 뒤 되돌리기 → 둘 다 원래 자리로", b.js("T.store().items.map(i => i.name)") == order and "2개" in msg,
-              [msg, b.js("T.store().items.map(i => i.name)")])
+        settle()
+        check("연달아 2개 지운 뒤 되돌리기 → 둘 다 원래 자리로", [r["name"] for r in b.js("T.db()")] == order and "2개" in msg,
+              [msg, b.js("T.db()")])
 
         b.js("T.li('Apple').querySelector('.check').click()")
+        settle()
         b.js("document.querySelector('#clear-checked').click()")
         names = b.js("T.names()")
         check("체크한 항목 한꺼번에 지우기", "계란" not in names and "Apple" not in names and len(names) == 4, names)
         check("다 지우면 버튼 비활성", b.js("document.querySelector('#clear-checked').disabled"), "disabled")
+        settle()
 
-        before = b.js("JSON.stringify(T.store())")
-        b.reload()
-        b.js(HELPERS)
-        check("새로고침해도 목록·정렬 유지", b.js("JSON.stringify(T.store())") == before and b.js("document.querySelector('#sort').value") == "priceDesc",
-              b.js("T.names()"))
+        before_rows = b.js("T.db()")
+        before_names = b.js("T.names()")
+        fresh()
+        check("새로고침해도 DB 목록·정렬 유지", b.js("T.names()") == before_names and len(before_rows) == 4
+              and b.js("document.querySelector('#sort').value") == "priceDesc", [before_names, b.js("T.names()")])
 
         b.js("T.add('<img src=x onerror=window.__xss=1>', '100')")
-        time.sleep(0.3)
+        settle("T.names().length === 5")
         check("이름의 HTML은 글자로만 표시", not b.js("!!window.__xss") and b.js("!document.querySelector('#list img')"), "img 태그 없음")
 
-        b.js("localStorage.setItem('std07.shopping.v1', '{망가진 json'); true")
+        # 연결이 끊겼을 때: 화면은 바로 바뀌지만 저장 실패를 알리고, 다시 연결되면 DB 목록으로 맞춘다.
+        b.js("T.offline = true; T.li('두부').querySelector('.check').click()")
+        b.wait("document.querySelector('#toast-msg').textContent.includes('저장하지 못했습니다')", 10)
+        b.wait("!document.querySelector('#retry').hidden", 10)
+        check("연결 끊김 → 저장 실패 알림·다시 시도 버튼", b.js("!document.querySelector('#retry').hidden"),
+              [b.js("document.querySelector('#toast-msg').textContent"), b.js("document.querySelector('#status').textContent")])
+        b.js("T.offline = false; document.querySelector('#retry').click()")
+        # 다시 시도 버튼은 누르자마자 숨으므로, DB 목록이 실제로 다시 그려질 때(체크 해제)까지 기다린다.
+        settle("document.querySelector('#retry').hidden && !T.li('두부')?.querySelector('.check').checked")
+        check("다시 시도 → DB 목록으로 복구(체크 안 된 상태)", not b.js("T.li('두부').querySelector('.check').checked")
+              and len(b.js("T.names()")) == 5, b.js("T.names()"))
+
+        # 예전 버전이 localStorage에 남긴 목록 → 처음 열 때 DB로 옮긴다
+        old = {"items": [{"id": 7, "name": "옛 품목 B", "price": 500, "qty": 1, "checked": True},
+                         {"id": 3, "name": "옛 품목 A", "price": None, "qty": 2, "checked": False},
+                         {"id": 9, "name": "", "price": 1}],
+               "sort": "name", "checkedLast": True, "nextId": 10}
+        b.js(f"localStorage.removeItem('std07.prefs.v2'); localStorage.setItem('std07.shopping.v1', {json.dumps(json.dumps(old, ensure_ascii=False))}); true")
+        fresh()
+        rows = b.js("T.db()")
+        moved = [(r["name"], r["price"], r["qty"], r["checked"]) for r in rows][-2:]
+        check("localStorage의 이전 목록을 DB로 옮김(옛 순서·체크 유지, 이상한 값은 버림)",
+              moved == [("옛 품목 A", None, 2, False), ("옛 품목 B", 500, 1, True)] and len(rows) == 7, rows)
+        check("옮긴 뒤 원본은 백업 키로, 정렬 설정도 이어받음",
+              b.js("localStorage.getItem('std07.shopping.v1') === null && !!localStorage.getItem('std07.shopping.v1.migrated')")
+              and b.js("document.querySelector('#sort').value") == "name", b.js("Object.keys(localStorage)"))
+        fresh()
+        check("다시 열어도 두 번 옮기지 않음", len(b.js("T.db()")) == 7, len(b.js("T.db()")))
+
+        b.js("localStorage.setItem('std07.prefs.v2', '{망가진 json'); true")
+        fresh()
+        check("설정값이 깨져도 기본 정렬로 목록 표시", b.js("document.querySelector('#sort').value") == "added" and len(b.js("T.names()")) == 7,
+              b.js("T.names()"))
+
+        # 목록을 받기 전에 추가해도 들어가고, 늦게 온 목록 응답이 그 항목을 지우지 않는다.
         b.reload()
         b.js(HELPERS)
-        check("저장값이 깨져도 빈 목록으로 시작", b.js("T.names().length === 0 && !document.querySelector('#empty').hidden"), b.js("T.names()"))
+        b.js("T.add('빵', '2000')")
+        settle("T.names().includes('빵')")
+        time.sleep(1)
+        check("불러오는 중에 추가해도 저장·표시", "빵" in b.js("T.names()") and "빵" in [r["name"] for r in b.js("T.db()")]
+              and len(b.js("T.names()")) == 8, b.js("T.names()"))
 
         # 화면 모양: 데스크톱 라이트·모바일 다크
-        b.js("['양파','대파 한 단','삼겹살','두부'].forEach((n,i) => T.add(n, String((i+1)*2300), String(i%2+1))); T.li('양파').querySelector('.check').click(); true")
+        b.js("['양파','대파 한 단','삼겹살'].forEach((n,i) => T.add(n, String((i+1)*2300), String(i%2+1))); true")
+        settle("T.names().length === 11")
+        b.js("T.li('양파').querySelector('.check').click()")
+        settle()
         b.js("window.scrollTo(0,0)")
         b.viewport(1000, 700)
         shots = [b.shot("desktop-light.png")]

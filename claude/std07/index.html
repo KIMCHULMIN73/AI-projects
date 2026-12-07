@@ -7,6 +7,8 @@
   <!-- 아이콘을 페이지에 넣어 둔다. 없으면 브라우저가 /favicon.ico를 찾다 404를 낸다. -->
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E🛒%3C/text%3E%3C/svg%3E">
   <link rel="stylesheet" href="style.css">
+  <!-- DB 연결 설정(git에 올리지 않음, config.example.js 참고). defer라 app.js보다 먼저 실행된다. -->
+  <script src="config.js" defer></script>
   <script src="app.js" defer></script>
 </head>
 <body>
@@ -28,6 +30,8 @@
     <p id="form-error" class="error" role="alert" hidden></p>
 
     <div class="toolbar">
+      <label class="sr-only" for="search">품목 찾기</label>
+      <input id="search" class="search" type="search" placeholder="찾기" autocomplete="off">
       <label class="sort">정렬
         <select id="sort">
           <option value="added">추가한 순</option>
@@ -40,7 +44,9 @@
       <button id="clear-checked" type="button" class="ghost">체크한 항목 지우기</button>
     </div>
 
+    <p id="status" class="status" role="status"><span id="status-msg"></span> <button id="retry" type="button" class="ghost" hidden>다시 시도</button></p>
     <ul id="list" class="list"></ul>
+    <p id="no-match" class="empty" hidden></p>
     <p id="empty" class="empty" hidden>아직 적어 둔 품목이 없습니다.<br>생각날 때마다 위에 적어 두세요.</p>
     <p class="hint">품목 이름·수량·가격을 누르면 고칠 수 있습니다.</p>
   </main>

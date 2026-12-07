@@ -5,8 +5,9 @@
 #   ./run.sh 8041       → 다른 포트로
 #   NO_OPEN=1 ./run.sh  → 브라우저 자동 실행 없이
 #
-# 포트를 고정하는 이유: 목록은 브라우저 localStorage에 저장되는데, localStorage는 주소의
-# 포트마다 따로 보관된다. 포트를 바꾸면 목록이 사라진 것처럼 보인다(지워진 것은 아니다).
+# 목록은 Supabase(shopping_items 테이블)에 저장되므로 포트와 상관없다. 다만 정렬 설정과,
+# 예전 버전이 남긴 localStorage 목록(처음 열 때 DB로 옮긴다)은 주소의 포트마다 따로 보관되므로
+# 늘 같은 포트로 연다. config.js(Supabase 주소·키)가 있어야 한다 — config.example.js 참고.
 
 set -euo pipefail
 cd "$(dirname "$0")"
@@ -63,11 +64,14 @@ case "$(port_state)" in
   other)
     echo "포트 ${PORT}번은 다른 프로그램이 쓰고 있습니다." >&2
     echo "  사용 중인 프로세스 확인:  ss -ltnp | grep :${PORT}" >&2
-    echo "  다른 포트로 실행:         ./run.sh $((PORT + 1))  (목록은 포트마다 따로입니다)" >&2
+    echo "  다른 포트로 실행:         ./run.sh $((PORT + 1))  (정렬 설정은 포트마다 따로입니다)" >&2
     exit 1
     ;;
 esac
 
+if [ ! -f config.js ]; then
+  echo "주의: config.js가 없어 DB에 연결할 수 없습니다. cp config.example.js config.js 후 값을 채워 주세요." >&2
+fi
 echo "장보기 앱: ${URL}  (끄려면 Ctrl+C)"
 ( sleep 0.7; open_browser ) &
 # 127.0.0.1에만 묶어 같은 네트워크의 다른 기기에서는 열리지 않게 한다.

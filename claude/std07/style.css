@@ -91,9 +91,22 @@ button { cursor: pointer; }
 /* 도구 줄 */
 .toolbar {
   display: flex; align-items: center; gap: 14px; flex-wrap: wrap;
-  margin: 18px 0 8px; color: var(--muted); font-size: 0.92rem;
+  margin: 18px 0 4px; color: var(--muted); font-size: 0.92rem;
 }
 .toolbar select { padding: 6px 10px; margin-left: 6px; color: var(--text); }
+.search {
+  /* 한 줄에 다 들어가도록 남는 폭만큼만 쓴다(데스크톱에서 '체크한 항목 지우기'가 밀려 내려가지 않게) */
+  flex: 1 1 5rem; max-width: 9rem; min-width: 5rem; padding: 6px 10px;
+  border: 1px solid var(--line); border-radius: 10px; background: var(--card); color: var(--text);
+}
+.search:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; border-color: transparent; }
+
+/* 불러오는 중·저장 중·연결 실패 — 저장할 때마다 목록이 들썩이지 않게 한 줄 자리를 늘 잡아 둔다 */
+.status { min-height: 1.5em; margin: 0 2px 4px; color: var(--muted); font-size: 0.85rem; text-align: right; }
+.status.bad { text-align: left; }
+.status.bad { color: var(--danger); }
+.status .ghost { margin-left: 6px; }
+.status button[hidden] { display: none; }
 .check-last { display: inline-flex; align-items: center; gap: 6px; cursor: pointer; }
 .toolbar .ghost { margin-left: auto; }
 

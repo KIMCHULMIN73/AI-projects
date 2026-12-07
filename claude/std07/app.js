@@ -1,12 +1,21 @@
 'use strict';
 
-// 주말 장보기 리스트 — 데이터는 이 브라우저의 localStorage에만 저장된다(서버 없음).
+// 주말 장보기 리스트 — 품목은 Supabase의 shopping_items 테이블에 저장한다(REST + publishable 키).
+// 정렬 방식 같은 화면 설정만 이 브라우저의 localStorage에 둔다.
 (() => {
-  const STORAGE_KEY = 'std07.shopping.v1';
+  const OLD_KEY = 'std07.shopping.v1';               // 예전(localStorage 전용) 저장 형식 — 처음 열 때 DB로 옮긴다
+  const MIGRATED_KEY = 'std07.shopping.v1.migrated'; // 옮긴 뒤 남겨 두는 원본 백업
+  const PREFS_KEY = 'std07.prefs.v2';                // { sort, checkedLast }
   const SORTS = ['added', 'name', 'priceAsc', 'priceDesc'];
+  const MAX_NAME = 60;
   const MAX_PRICE = 100_000_000;
   const MAX_QTY = 999;
   const UNDO_MS = 6000;
+
+  const cfg = window.STD07_SUPABASE || {};
+  // ?table=test 는 자동 점검 전용 테이블(같은 구조). 그 밖의 값은 무시한다.
+  const TABLE = new URLSearchParams(location.search).get('table') === 'test' ? 'shopping_items_test' : 'shopping_items';
+  const COLS = 'id,name,price,qty,checked';
 
   const won = new Intl.NumberFormat('ko-KR');
   const collator = new Intl.Collator('ko', { numeric: true, sensitivity: 'base' });
@@ -18,18 +27,27 @@
     price: $('#new-price'),
     qty: $('#new-qty'),
     error: $('#form-error'),
+    search: $('#search'),
     sort: $('#sort'),
     checkedLast: $('#checked-last'),
     clearChecked: $('#clear-checked'),
+    status: $('#status'),
+    statusMsg: $('#status-msg'),
+    retry: $('#retry'),
     list: $('#list'),
     empty: $('#empty'),
+    noMatch: $('#no-match'),
     summary: $('#summary'),
     toast: $('#toast'),
     toastMsg: $('#toast-msg'),
     toastUndo: $('#toast-undo'),
   };
 
-  let state = load();
+  const prefs = loadPrefs();
+  let state = { items: [], sort: prefs.sort, checkedLast: prefs.checkedLast };
+  let loaded = false;          // DB에서 목록을 한 번이라도 받았는지
+  let loadError = '';          // 목록을 못 받았을 때 보여 줄 문구
+  let query = '';              // 검색어(저장하지 않음)
   // 알림이 떠 있는 동안 지운 묶음들(지운 순서대로). 묶음 = [{ item, index }].
   // 연달아 지워도 되돌리기 한 번에 전부 되살린다.
   let undoBatches = [];
@@ -37,15 +55,17 @@
   let flashId = null;          // 방금 추가한 항목 — 한 번 반짝이게
   let focusAfterRender = null; // { id, action } — 다시 그린 뒤 포커스를 둘 곳(지정하지 않으면 원래 자리)
 
-  // ---------- 저장 ----------
+  // ---------- 값 다듬기 ----------
 
-  function defaults() {
-    return { items: [], sort: 'added', checkedLast: true, nextId: 1 };
+  // 이름은 앞뒤 공백을 빼고 60자(코드 포인트 기준 — DB의 char_length와 같다)까지.
+  // UTF-16 단위로 자르면 이모지가 반쪽으로 잘려 DB가 거부한다.
+  function clipName(s) {
+    return Array.from(String(s).trim()).slice(0, MAX_NAME).join('').trim();
   }
 
   function cleanItem(raw) {
     if (!raw || typeof raw !== 'object') return null;
-    const name = typeof raw.name === 'string' ? raw.name.trim().slice(0, 60) : '';
+    const name = typeof raw.name === 'string' ? clipName(raw.name) : '';
     const id = Number.isInteger(raw.id) && raw.id > 0 ? raw.id : null;
     if (!name || id === null) return null;
     const price = Number.isInteger(raw.price) && raw.price >= 0 && raw.price <= MAX_PRICE ? raw.price : null;
@@ -53,40 +73,144 @@
     return { id, name, price, qty, checked: raw.checked === true };
   }
 
-  function load() {
+  // ---------- 화면 설정(localStorage) ----------
+
+  function loadPrefs() {
     let raw;
     try {
-      raw = JSON.parse(localStorage.getItem(STORAGE_KEY));
+      raw = JSON.parse(localStorage.getItem(PREFS_KEY));
     } catch {
       raw = null;
     }
-    if (!raw || !Array.isArray(raw.items)) return defaults();
-    const seen = new Set();
-    const items = [];
-    for (const r of raw.items) {
-      const it = cleanItem(r);
-      if (it && !seen.has(it.id)) { seen.add(it.id); items.push(it); }
-    }
-    const maxId = items.reduce((m, it) => Math.max(m, it.id), 0);
-    return {
-      items,
-      sort: SORTS.includes(raw.sort) ? raw.sort : 'added',
-      checkedLast: raw.checkedLast !== false,
-      nextId: Math.max(Number.isInteger(raw.nextId) ? raw.nextId : 1, maxId + 1),
-    };
+    raw = raw && typeof raw === 'object' ? raw : {};
+    return { sort: SORTS.includes(raw.sort) ? raw.sort : 'added', checkedLast: raw.checkedLast !== false };
   }
 
-  function save() {
+  function savePrefs() {
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      localStorage.setItem(PREFS_KEY, JSON.stringify({ sort: state.sort, checkedLast: state.checkedLast }));
     } catch {
-      showToast('저장하지 못했습니다. 브라우저 저장 공간을 확인해 주세요.', false);
+      // 설정은 못 남겨도 목록에는 지장이 없다.
     }
   }
 
-  function commit() {
-    save();
-    render();
+  // ---------- DB(Supabase REST) ----------
+
+  async function api(method, path, body, prefer) {
+    const headers = { apikey: cfg.key };
+    if (body !== undefined) headers['Content-Type'] = 'application/json';
+    if (prefer) headers.Prefer = prefer;
+    const res = await fetch(`${cfg.url.replace(/\/+$/, '')}/rest/v1/${TABLE}${path}`, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      cache: 'no-store',
+    });
+    if (!res.ok) {
+      let detail = '';
+      try { detail = (await res.json()).message || ''; } catch { /* 본문 없음 */ }
+      throw new Error(`${res.status} ${detail}`.trim());
+    }
+    return res.status === 204 ? null : res.json();
+  }
+
+  const db = {
+    list: () => api('GET', `?select=${COLS}&order=id`),
+    insert: (rows) => api('POST', `?select=${COLS}`, rows, 'return=representation'),
+    // 되돌리기: 지운 항목을 원래 id 그대로 다시 넣는다. 다른 탭에서 이미 되살렸으면 건너뛴다.
+    restore: (rows) => api('POST', `?select=${COLS}`, rows, 'resolution=ignore-duplicates,return=representation'),
+    update: (id, patch) => api('PATCH', `?id=eq.${id}`, patch, 'return=minimal'),
+    remove: (ids) => api('DELETE', `?id=in.(${ids.join(',')})`, undefined, 'return=minimal'),
+  };
+
+  // 쓰기는 한 줄로 세워 차례대로 보낸다. 추가가 끝나기 전에 그 항목을 고치거나,
+  // 연달아 추가한 품목의 id 순서가 뒤바뀌는 일을 막는다.
+  // 화면은 먼저 바꾸고(낙관적 갱신) 실패하면 알린 뒤 DB의 목록으로 다시 맞춘다.
+  let queue = Promise.resolve();
+  let pending = 0;
+  let needsRefresh = false; // 줄이 빈 뒤 DB 목록으로 다시 맞출지(쓰기 실패, 또는 받는 사이 쓰기가 끼어듦)
+  let writeSeq = 0;         // 지금까지 시작한 쓰기 수 — 목록을 받는 사이에 쓰기가 끼었는지 가린다
+
+  function write(what, fn) {
+    pending++;
+    writeSeq++;
+    renderStatus();
+    const p = queue.then(fn).then(
+      (result) => result ?? true,
+      (err) => {
+        console.warn('[std07] DB 저장 실패:', err.message);
+        showToast(`${what} 저장하지 못했습니다. 인터넷 연결을 확인해 주세요.`, false);
+        needsRefresh = true;
+        return null;
+      },
+    );
+    queue = p.then(async () => {
+      pending--;
+      if (needsRefresh && pending === 0) {
+        needsRefresh = false;
+        await refresh();
+      }
+      renderStatus();
+    });
+    return p;
+  }
+
+  // DB의 목록을 받아 화면에 반영한다. 편집 중이면 그 편집을 마칠 때 다시 그린다(renderSoon).
+  async function refresh() {
+    const seqAtStart = writeSeq;
+    try {
+      const rows = await db.list();
+      // 받는 사이에 화면을 먼저 바꾼 쓰기가 있었으면 이 목록은 낡았다. 버리고, 쓰기가 끝난 뒤 다시 받는다.
+      if (writeSeq !== seqAtStart) {
+        needsRefresh = true;
+        if (pending === 0) return refresh();
+        return;
+      }
+      const seen = new Set();
+      state.items = [];
+      for (const r of rows) {
+        const it = cleanItem(r);
+        if (it && !seen.has(it.id)) { seen.add(it.id); state.items.push(it); }
+      }
+      loaded = true;
+      loadError = '';
+    } catch (err) {
+      console.warn('[std07] 목록을 받지 못함:', err.message);
+      loadError = '저장소(DB)에 연결하지 못했습니다. 인터넷 연결을 확인해 주세요.';
+    }
+    renderStatus();
+    renderSoon();
+  }
+
+  // 예전 버전은 이 브라우저의 localStorage에만 품목을 저장했다. 남아 있으면 DB로 옮기고,
+  // 원본은 MIGRATED_KEY로 옮겨 둔다(지우지 않는다). 옮긴 품목 수를 돌려준다.
+  async function migrateLocal() {
+    const text = localStorage.getItem(OLD_KEY);
+    if (text === null) return 0;
+    let raw;
+    try {
+      raw = JSON.parse(text);
+    } catch {
+      raw = null;
+    }
+    if (raw && typeof raw === 'object' && localStorage.getItem(PREFS_KEY) === null) {
+      if (SORTS.includes(raw.sort)) state.sort = raw.sort;
+      if (raw.checkedLast === false) state.checkedLast = false;
+      savePrefs();
+    }
+    const items = (raw && Array.isArray(raw.items) ? raw.items : []).map(cleanItem).filter(Boolean);
+    items.sort((a, b) => a.id - b.id); // 추가한 순서를 유지하도록 옛 id 순으로 넣는다(새 id는 DB가 매긴다)
+    if (items.length) {
+      try {
+        await db.insert(items.map(({ name, price, qty, checked }) => ({ name, price, qty, checked })));
+      } catch (err) {
+        console.warn('[std07] 이전 데이터 옮기기 실패:', err.message);
+        return -1; // 원본을 그대로 두고 다음에 다시 시도한다
+      }
+    }
+    localStorage.setItem(MIGRATED_KEY, text);
+    localStorage.removeItem(OLD_KEY);
+    return items.length;
   }
 
   // ---------- 입력 해석 ----------
@@ -108,7 +232,7 @@
     return n >= 1 && n <= MAX_QTY ? n : NaN;
   }
 
-  // ---------- 정렬 ----------
+  // ---------- 정렬·검색 ----------
 
   function byName(a, b) {
     return collator.compare(a.name, b.name) || a.id - b.id;
@@ -135,6 +259,10 @@
       if (state.checkedLast && a.checked !== b.checked) return a.checked ? 1 : -1;
       return cmp(a, b);
     });
+  }
+
+  function matches(item) {
+    return !query || item.name.toLocaleLowerCase('ko').includes(query);
   }
 
   // ---------- 화면 ----------
@@ -165,7 +293,7 @@
     const want = focusAfterRender || currentFocus();
     focusAfterRender = null;
 
-    const items = sortedItems();
+    const items = sortedItems().filter(matches);
     els.list.replaceChildren(...items.map(renderItem));
     restoreFocus(want);
     renderMeta();
@@ -180,9 +308,12 @@
     }
   }
 
-  // 목록 밖의 표시(빈 목록 안내·정렬·버튼 상태·요약)만 갱신한다.
+  // 목록 밖의 표시(빈 목록·검색 결과 없음 안내·정렬·버튼 상태·요약)만 갱신한다.
   function renderMeta() {
-    els.empty.hidden = state.items.length > 0;
+    els.empty.hidden = !loaded || state.items.length > 0;
+    const noMatch = loaded && state.items.length > 0 && query !== '' && !state.items.some(matches);
+    els.noMatch.hidden = !noMatch;
+    if (noMatch) els.noMatch.textContent = `'${els.search.value.trim()}'와(과) 맞는 품목이 없습니다.`;
     els.sort.value = state.sort;
     els.checkedLast.checked = state.checkedLast;
     const checkedCount = state.items.filter((it) => it.checked).length;
@@ -191,9 +322,23 @@
     renderSummary(checkedCount);
   }
 
+  // 불러오는 중·연결 실패·저장 중 표시. 점검 스크립트가 쓰기 완료를 기다리도록 body에도 남긴다.
+  function renderStatus() {
+    document.body.dataset.pending = String(pending);
+    document.body.dataset.loaded = String(loaded);
+    let msg = '';
+    if (loadError) msg = loadError;
+    else if (!loaded) msg = '목록을 불러오는 중…';
+    else if (pending > 0) msg = '저장 중…';
+    els.status.classList.toggle('bad', !!loadError);
+    els.statusMsg.textContent = msg;
+    els.retry.hidden = !loadError;
+  }
+
   // 편집칸에서 포커스가 빠져 저장할 때는 목록을 바로 다시 그리지 않는다. 사용자가 다른 항목의
   // 체크박스·버튼을 누르는 중이면 그 버튼이 사라져 클릭이 씹히기 때문이다.
-  // 누르던 버튼에서 손을 뗀 뒤(클릭이 처리된 뒤)에 다시 그린다.
+  // 누르던 버튼에서 손을 뗀 뒤(클릭이 처리된 뒤)에 다시 그린다. DB 응답이 늦게 와서
+  // 다시 그릴 때도 같은 이유로 이 길을 쓴다.
   let pointerIsDown = false;
   let renderQueued = false;
   document.addEventListener('pointerdown', () => { pointerIsDown = true; }, true);
@@ -209,11 +354,16 @@
     if (!pointerIsDown) setTimeout(flushRender, 0);
   }
 
+  function isEditing() {
+    return !!(document.activeElement && document.activeElement.classList.contains('edit-input'));
+  }
+
   function flushRender() {
     if (!renderQueued) return;
     // 그 사이 다른 칸 편집을 시작했으면 건드리지 않는다. 그 편집을 마칠 때 다시 그린다.
-    if (document.activeElement && document.activeElement.classList.contains('edit-input')) {
+    if (isEditing()) {
       renderQueued = false;
+      renderMeta();
       return;
     }
     render();
@@ -292,19 +442,33 @@
   }
 
   function addItem() {
-    const name = els.name.value.trim();
+    const name = clipName(els.name.value);
     const price = parsePrice(els.price.value);
     const qty = parseQty(els.qty.value);
 
+    // 목록을 다 받기 전에도 추가할 수 있다. 쓰기 줄은 목록과 상관없고, 받은 목록과 겹치면 findItem이 거른다.
     if (!name) return formError('품목 이름을 적어 주세요.', els.name);
     if (Number.isNaN(price)) return formError('가격은 숫자로 적어 주세요. (예: 3500 또는 3,500)', els.price);
     if (Number.isNaN(qty)) return formError(`수량은 1~${MAX_QTY} 사이로 적어 주세요.`, els.qty);
-
-    const item = { id: state.nextId++, name: name.slice(0, 60), price, qty, checked: false };
-    state.items.push(item);
-    flashId = item.id;
     formError('');
-    commit();
+
+    // id는 DB가 매기므로 응답이 온 뒤에 목록에 넣는다. 입력칸은 바로 비워 이어서 적을 수 있게 한다.
+    const typed = { name: els.name.value, price: els.price.value, qty: els.qty.value };
+    write(`'${name}'을(를)`, () => db.insert([{ name, price, qty, checked: false }])).then((rows) => {
+      const item = rows && cleanItem(rows[0]);
+      if (!item) {
+        // 실패하면 입력칸이 비어 있을 때만 적었던 값을 되돌려 놓는다.
+        if (!els.name.value) {
+          els.name.value = typed.name;
+          els.price.value = typed.price;
+          els.qty.value = typed.qty;
+        }
+        return;
+      }
+      if (!findItem(item.id)) state.items.push(item);
+      flashId = item.id;
+      renderSoon();
+    });
     return true;
   }
 
@@ -313,6 +477,11 @@
     els.error.hidden = !msg;
     if (focusEl) focusEl.focus();
     return false;
+  }
+
+  function updateItem(item, patch) {
+    Object.assign(item, patch);
+    write(`'${item.name}' 변경을`, () => db.update(item.id, patch));
   }
 
   function removeItems(ids) {
@@ -324,7 +493,9 @@
     state.items = state.items.filter((it) => !ids.includes(it.id));
     if (els.toast.hidden) undoBatches = [];
     undoBatches.push(entries);
-    commit();
+    render();
+    const gone = entries.map((e) => e.item.id);
+    write(entries.length === 1 ? `'${entries[0].item.name}' 삭제를` : `${entries.length}개 삭제를`, () => db.remove(gone));
 
     const count = undoBatches.reduce((n, b) => n + b.length, 0);
     showToast(count === 1 ? `'${entries[0].item.name}'을(를) 지웠습니다.` : `${count}개를 지웠습니다.`, true);
@@ -334,20 +505,22 @@
     if (undoBatches.length === 0) return;
     // 나중에 지운 묶음부터 거꾸로, 묶음 안에서는 앞쪽부터 원래 자리에 끼워 넣는다.
     // 지울 때 기록한 index는 그 시점 목록 기준이므로 이 순서여야 제자리로 돌아간다.
-    // 다른 탭에서 이미 되살렸으면 중복을 만들지 않는다.
+    // 원래 id 그대로 되살리므로 '추가한 순' 자리도 그대로다.
     let first = null;
+    const rows = [];
     for (const batch of [...undoBatches].reverse()) {
       for (const { item, index } of batch) {
         if (findItem(item.id)) continue;
         state.items.splice(Math.min(index, state.items.length), 0, item);
-        state.nextId = Math.max(state.nextId, item.id + 1);
+        rows.push({ id: item.id, name: item.name, price: item.price, qty: item.qty, checked: item.checked });
         first = item;
       }
     }
     undoBatches = [];
     hideToast();
     if (first) focusAfterRender = { id: first.id, action: 'edit-name' };
-    commit();
+    render();
+    if (rows.length) write('되돌리기를', () => db.restore(rows));
   }
 
   // ---------- 제자리 편집 ----------
@@ -357,7 +530,7 @@
     input.className = 'edit-input' + (field === 'price' ? ' num' : field === 'qty' ? ' qty' : '');
     if (field === 'name') {
       input.value = item.name;
-      input.maxLength = 60;
+      input.maxLength = MAX_NAME;
     } else if (field === 'price') {
       input.value = item.price === null ? '' : String(item.price);
       input.inputMode = 'numeric';
@@ -379,18 +552,17 @@
       if (how !== 'escape') {
         const v = input.value;
         if (field === 'name') {
-          const name = v.trim().slice(0, 60);
-          if (name) item.name = name;
+          const name = clipName(v);
+          if (name && name !== item.name) updateItem(item, { name });
         } else if (field === 'price') {
           const p = parsePrice(v);
-          if (!Number.isNaN(p)) item.price = p;
-          else showToast('가격은 숫자로 적어 주세요. 바꾸지 않았습니다.', false);
+          if (Number.isNaN(p)) showToast('가격은 숫자로 적어 주세요. 바꾸지 않았습니다.', false);
+          else if (p !== item.price) updateItem(item, { price: p });
         } else {
           const q = parseQty(v);
-          if (!Number.isNaN(q)) item.qty = q;
-          else showToast(`수량은 1~${MAX_QTY} 사이여야 합니다. 바꾸지 않았습니다.`, false);
+          if (Number.isNaN(q)) showToast(`수량은 1~${MAX_QTY} 사이여야 합니다. 바꾸지 않았습니다.`, false);
+          else if (q !== item.qty) updateItem(item, { qty: q });
         }
-        save();
       }
       if (how === 'blur') {
         // 편집칸 자리만 새 버튼으로 바꾸고, 목록 전체(정렬 반영)는 클릭이 끝난 뒤 다시 그린다.
@@ -469,8 +641,8 @@
     if (t.dataset.action !== 'toggle') return;
     const item = findItem(Number(t.closest('.item').dataset.id));
     if (!item) return;
-    item.checked = t.checked;
-    commit();
+    updateItem(item, { checked: t.checked });
+    render();
   });
 
   els.list.addEventListener('click', (e) => {
@@ -486,14 +658,28 @@
     }
   });
 
+  // 검색은 받아 둔 목록을 이름으로 거른다(대소문자 무시). 요약·일괄 삭제는 전체 목록 기준이다.
+  els.search.addEventListener('input', () => {
+    query = els.search.value.trim().toLocaleLowerCase('ko');
+    render();
+  });
+  els.search.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && els.search.value) {
+      els.search.value = '';
+      els.search.dispatchEvent(new Event('input'));
+    }
+  });
+
   els.sort.addEventListener('change', () => {
     if (SORTS.includes(els.sort.value)) state.sort = els.sort.value;
-    commit();
+    savePrefs();
+    render();
   });
 
   els.checkedLast.addEventListener('change', () => {
     state.checkedLast = els.checkedLast.checked;
-    commit();
+    savePrefs();
+    render();
   });
 
   els.clearChecked.addEventListener('click', () => {
@@ -505,13 +691,44 @@
 
   els.toastUndo.addEventListener('click', undoRemove);
 
-  // 다른 탭에서 고치면 이 탭도 따라간다. 편집 중인 칸이 있으면 덮어쓰지 않는다.
-  window.addEventListener('storage', (e) => {
-    if (e.key !== STORAGE_KEY) return;
-    if (document.activeElement && document.activeElement.classList.contains('edit-input')) return;
-    state = load();
-    render();
+  els.retry.addEventListener('click', () => {
+    loadError = '';
+    renderStatus();
+    start();
   });
 
+  // 다른 탭·기기에서 고친 내용은 이 탭으로 돌아올 때 DB에서 다시 받아 따라간다.
+  // 편집 중이거나 아직 보내지 않은 변경이 있으면 건너뛴다(덮어쓰지 않게).
+  let lastSync = 0;
+  function syncIfIdle() {
+    if (!loaded || pending > 0 || isEditing() || Date.now() - lastSync < 2000) return;
+    lastSync = Date.now();
+    refresh();
+  }
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) syncIfIdle(); });
+  window.addEventListener('focus', syncIfIdle);
+
+  // 다른 탭에서 정렬 설정을 바꾸면 따라간다.
+  window.addEventListener('storage', (e) => {
+    if (e.key !== PREFS_KEY) return;
+    Object.assign(state, loadPrefs());
+    if (!isEditing()) render();
+  });
+
+  async function start() {
+    if (!cfg.url || !cfg.key) {
+      loadError = 'DB 연결 설정(config.js)이 없습니다. config.example.js를 복사해 만들어 주세요.';
+      renderStatus();
+      return;
+    }
+    const moved = await migrateLocal();
+    lastSync = Date.now();
+    await refresh();
+    if (moved > 0) showToast(`이 브라우저에 저장돼 있던 ${moved}개를 DB로 옮겼습니다.`, false);
+    else if (moved < 0) showToast('이 브라우저에 있던 이전 목록을 DB로 옮기지 못했습니다. 다음에 다시 시도합니다.', false);
+  }
+
+  renderStatus();
   render();
+  start();
 })();
