@@ -6,6 +6,13 @@
 set -eu
 cd "$(dirname "$0")"
 
+# 붙여 넣을 때 섞이기 쉬운 앞뒤 공백·줄바꿈은 떼어 낸다(grep은 줄 단위라 줄바꿈이 섞여도 통과해 config.js가 깨진다).
+SUPABASE_URL=$(printf '%s' "${SUPABASE_URL-}" | tr -d ' \t\r\n')
+SUPABASE_PUBLISHABLE_KEY=$(printf '%s' "${SUPABASE_PUBLISHABLE_KEY-}" | tr -d ' \t\r\n')
+SUPABASE_URL=${SUPABASE_URL%/}
+[ -n "$SUPABASE_URL" ] || unset SUPABASE_URL
+[ -n "$SUPABASE_PUBLISHABLE_KEY" ] || unset SUPABASE_PUBLISHABLE_KEY
+
 : "${SUPABASE_URL:?환경 변수 SUPABASE_URL이 없습니다 (Vercel → Settings → Environment Variables)}"
 : "${SUPABASE_PUBLISHABLE_KEY:?환경 변수 SUPABASE_PUBLISHABLE_KEY가 없습니다 (Vercel → Settings → Environment Variables)}"
 
